@@ -89,9 +89,11 @@ in `e2e/cronjobs.yaml` and checks what arrives in Downbeat through its API.
 CI runs it in k3s against `e2e/fakedownbeat`, an in-memory stand-in for the
 Downbeat API; Downbeat's own CI runs it against the real app.
 
-Releases: tag `vX.Y.Z` (matching `version` and `appVersion` in
-`charts/downbeat-agent/Chart.yaml`) to publish the image
-`ghcr.io/downbeat-hq/agent:X.Y.Z` and the chart.
+Releases: raise `version` and `appVersion` in
+`charts/downbeat-agent/Chart.yaml` and merge to main. The release workflow
+publishes the image `ghcr.io/downbeat-hq/agent:X.Y.Z` and the chart for a
+version it has not published yet; every push to main also updates the
+`:edge` image.
 
 ## License
 
