@@ -1,0 +1,113 @@
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,61}[a-z0-9])?$" (toString .Values.cluster)) }}
+{{- fail "set cluster to this cluster's name in Downbeat: 1 to 63 lower-case letters, digits, '-' and '.'" }}
+{{- end }}
+{{- if not (has (toString .Values.logs.capture) (list "off" "failed" "all")) }}
+{{- fail "logs.capture must be off, failed or all" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "downbeat-agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "downbeat-agent.labels" . | nindent 4 }}
+spec:
+  # One agent per cluster: two would report every run twice.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "downbeat-agent.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "downbeat-agent.selector" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "downbeat-agent.fullname" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: DOWNBEAT_URL
+              value: {{ .Values.url | quote }}
+            - name: DOWNBEAT_CLUSTER
+              value: {{ .Values.cluster | quote }}
+            - name: DOWNBEAT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "downbeat-agent.secretName" . }}
+                  key: {{ .Values.existingSecretKey }}
+            - name: DOWNBEAT_NAMESPACES
+              value: {{ join "," .Values.namespaces | quote }}
+            - name: DOWNBEAT_OPT_IN
+              value: {{ .Values.optIn | quote }}
+            - name: DOWNBEAT_ALERT_EMAILS
+              value: {{ join "," .Values.alerts.emails | quote }}
+            - name: DOWNBEAT_CHANNEL_IDS
+              value: {{ join "," .Values.alerts.channelIds | quote }}
+            - name: DOWNBEAT_LOGS
+              value: {{ .Values.logs.capture | quote }}
+            - name: DOWNBEAT_LOG_LINES
+              value: {{ .Values.logs.lines | quote }}
+            - name: DOWNBEAT_SYNC_INTERVAL
+              value: {{ .Values.syncInterval | quote }}
+            - name: DOWNBEAT_HEALTH_ADDR
+              value: ":8081"
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: health
+              containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

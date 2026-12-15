@@ -1,0 +1,4 @@
+/downbeat-agent
+/fakedownbeat
+*.tgz
+fake.log

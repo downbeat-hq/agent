@@ -1,0 +1,82 @@
+# CronJobs for the end-to-end test. Every minute, so a run lands within the
+# test's wait.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ok-job
+  namespace: e2e
+  annotations:
+    downbeat.sh/grace: "2m"
+spec:
+  schedule: "* * * * *"
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: main
+              image: busybox:1.37
+              command: ["sh", "-c", "echo working; sleep 3; echo done"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bad-job
+  namespace: e2e
+spec:
+  schedule: "* * * * *"
+  timeZone: Asia/Tbilisi
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: main
+              image: busybox:1.37
+              command: ["sh", "-c", "echo about to fail; exit 3"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: paused-job
+  namespace: e2e
+spec:
+  schedule: "0 3 * * *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: main
+              image: busybox:1.37
+              command: ["true"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ignored-job
+  namespace: e2e
+  annotations:
+    downbeat.sh/monitor: "false"
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: main
+              image: busybox:1.37
+              command: ["true"]
