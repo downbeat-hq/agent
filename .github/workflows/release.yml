@@ -1,33 +1,28 @@
 name: Release
 
-# Tag vX.Y.Z to publish the image ghcr.io/downbeat-hq/agent:X.Y.Z (and
-# :latest) and the chart oci://ghcr.io/downbeat-hq/charts/downbeat-agent
-# X.Y.Z. Pushes to main publish the image as :edge only.
+# Every push to main publishes the image ghcr.io/downbeat-hq/agent:edge.
+# A release is cut by raising `version` (and `appVersion`, the same) in
+# charts/downbeat-agent/Chart.yaml: the first push to main with a version
+# that is not published yet publishes the image :X.Y.Z and :latest and the
+# chart oci://ghcr.io/downbeat-hq/charts/downbeat-agent X.Y.Z. Published
+# versions are never overwritten.
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
 
 permissions:
   contents: read
   packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Version
-        id: v
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            v="${GITHUB_REF_NAME#v}"
-            echo "version=$v" >> "$GITHUB_OUTPUT"
-            echo "tags=ghcr.io/downbeat-hq/agent:$v,ghcr.io/downbeat-hq/agent:latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=edge-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
-            echo "tags=ghcr.io/downbeat-hq/agent:edge" >> "$GITHUB_OUTPUT"
-          fi
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -35,25 +30,39 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: azure/setup-helm@v5
+      - name: Version
+        id: v
+        run: |
+          v=$(awk '/^version:/ {print $2}' charts/downbeat-agent/Chart.yaml)
+          app=$(awk '/^appVersion:/ {gsub(/"/, "", $2); print $2}' charts/downbeat-agent/Chart.yaml)
+          [ "$v" = "$app" ] || { echo "Chart.yaml: version $v and appVersion $app differ"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "ghcr.io/downbeat-hq/agent:$v" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/downbeat-hq/agent:edge" >> "$GITHUB_OUTPUT"
+            echo "build=edge-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/downbeat-hq/agent:edge,ghcr.io/downbeat-hq/agent:$v,ghcr.io/downbeat-hq/agent:latest" >> "$GITHUB_OUTPUT"
+            echo "build=$v" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.v.outputs.tags }}
-          build-args: VERSION=${{ steps.v.outputs.version }}
+          build-args: VERSION=${{ steps.v.outputs.build }}
           labels: |
             org.opencontainers.image.source=https://github.com/downbeat-hq/agent
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.description=Reports Kubernetes CronJob runs to Downbeat
-      - uses: azure/setup-helm@v5
-        if: startsWith(github.ref, 'refs/tags/v')
       - name: Publish the chart
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.v.outputs.release == 'true'
         run: |
           v="${{ steps.v.outputs.version }}"
-          grep -q "^version: $v$" charts/downbeat-agent/Chart.yaml || { echo "Chart.yaml version is not $v"; exit 1; }
-          grep -q "^appVersion: \"$v\"$" charts/downbeat-agent/Chart.yaml || { echo "Chart.yaml appVersion is not $v"; exit 1; }
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm package charts/downbeat-agent
           helm push "downbeat-agent-$v.tgz" oci://ghcr.io/downbeat-hq/charts
+          echo "Published agent $v: image ghcr.io/downbeat-hq/agent:$v, chart oci://ghcr.io/downbeat-hq/charts/downbeat-agent $v" >> "$GITHUB_STEP_SUMMARY"
