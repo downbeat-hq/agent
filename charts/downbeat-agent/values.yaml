@@ -1,0 +1,70 @@
+# The cluster's name in Downbeat: 1 to 63 lower-case letters, digits, '-'
+# and '.'. Required. The first report registers the cluster.
+cluster: ""
+
+# Your Downbeat API key: an editor key of a service account (Settings).
+# Prefer existingSecret, so the key never sits in your values file.
+apiKey: ""
+# Name of a Secret in the release namespace holding the key under
+# existingSecretKey. Made with, e.g.:
+#   kubectl -n downbeat create secret generic downbeat-agent --from-literal=api-key=dbk_...
+existingSecret: ""
+existingSecretKey: api-key
+
+# The Downbeat app.
+url: https://app.downbeat.sh
+
+# Namespaces to watch. Empty watches all, with a ClusterRole; a list gets a
+# Role in each of them instead.
+namespaces: []
+
+# false: every CronJob gets a check, except those annotated
+#   downbeat.sh/monitor: "false".
+# true: only CronJobs annotated downbeat.sh/monitor: "true".
+optIn: false
+
+# Who checks made by the agent alert. Left empty, new checks alert whoever
+# made the API key's service account and every Slack, Telegram and webhook
+# channel of the account. Changes made in Downbeat afterwards stick.
+alerts:
+  emails: []
+  channelIds: []
+
+# Container log capture, off by default. "failed" sends the last lines of a
+# failed run's pod with its failure; "all" with every run. Needs read access
+# to pod logs, which the chart grants only when this is not "off".
+logs:
+  capture: "off"
+  lines: 50
+
+# How often the agent sends the full CronJob list (it also sends it within
+# seconds of any change).
+syncInterval: 5m
+
+image:
+  repository: ghcr.io/downbeat-hq/agent
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+
+# Extra environment variables, e.g. DOWNBEAT_DEBUG=1 or proxy settings.
+extraEnv: []
+
+serviceAccount:
+  # Annotations for the agent's Kubernetes ServiceAccount.
+  annotations: {}

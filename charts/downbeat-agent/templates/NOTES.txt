@@ -1,0 +1,4 @@
+The Downbeat agent is reporting cluster "{{ .Values.cluster }}" to {{ .Values.url }}.
+
+Its CronJobs show up as checks within a minute. Check the agent with:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "downbeat-agent.fullname" . }}
