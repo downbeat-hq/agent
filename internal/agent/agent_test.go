@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -259,4 +260,38 @@ func TestConfigFromEnv(t *testing.T) {
 	if _, err := ConfigFromEnv(func(k string) string { return env[k] }); err == nil {
 		t.Fatal("bad DOWNBEAT_LOGS accepted")
 	}
+}
+
+// More Jobs than the old 4,096-entry event channel held. client-go queues
+// handler calls without limit, so a blocked handler never stopped the cache
+// sync; the agent now keeps one pending entry per Job instead, and starts
+// and reports as before.
+func TestManyJobsDoNotBlockStartup(t *testing.T) {
+	cj := cronJob("ops", "busy", nil)
+	objs := []runtime.Object{cj}
+	old := time.Now().Add(-48 * time.Hour)
+	for i := range 5000 {
+		j := jobOf(cj, "busy-"+strconv.Itoa(i))
+		finish(j, false, old)
+		objs = append(objs, j)
+	}
+	h := start(t, Config{}, objs...)
+	if got := h.fake.Checks(); len(got) != 1 || got[0] != "ops/busy" {
+		t.Fatalf("checks: %v", got)
+	}
+	// And it still reports a new run afterwards.
+	j := jobOf(cj, "busy-new")
+	now := metav1.Now()
+	j.Status.StartTime = &now
+	if _, err := h.kube.BatchV1().Jobs("ops").Create(h.ctx, j, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitFor("start ping", func() bool {
+		for _, p := range h.fake.Pings("ops/busy") {
+			if p.Kind == "start" && p.RunID != nil && *p.RunID == "busy-new" {
+				return true
+			}
+		}
+		return false
+	})
 }
