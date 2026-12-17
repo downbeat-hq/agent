@@ -85,3 +85,49 @@ jobs:
       - name: Fake Downbeat log
         if: always()
         run: cat fake.log || true
+
+  published:
+    # Installs the newest released chart and image from GHCR with no
+    # registry login, the way an outside user would, into a fresh k3s.
+    name: Published chart and image (k3s, anonymous pull)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v5
+      - name: Make sure no registry login is used
+        run: |
+          rm -f ~/.docker/config.json ~/.config/helm/registry/config.json
+          helm registry logout ghcr.io 2>/dev/null || true
+      - name: Start k3s
+        run: |
+          curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="$K3S_VERSION" \
+            sh -s - --disable=traefik,metrics-server --write-kubeconfig-mode=644
+          mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
+          for i in $(seq 1 60); do kubectl get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2; done
+          kubectl get nodes
+      - name: Pull the published chart anonymously
+        run: |
+          helm show chart oci://ghcr.io/downbeat-hq/charts/downbeat-agent
+          mkdir -p /tmp/chart
+          helm pull oci://ghcr.io/downbeat-hq/charts/downbeat-agent -d /tmp/chart
+          ls -l /tmp/chart
+      - name: Start the fake Downbeat
+        run: |
+          host=$(hostname -I | awk '{print $1}')
+          echo "DOWNBEAT_URL=http://$host:8080" >> "$GITHUB_ENV"
+          go build -o fakedownbeat ./e2e/fakedownbeat
+          ./fakedownbeat -addr :8080 -ping-base "http://$host:8080" -key dbk_e2e > fake.log 2>&1 &
+      - name: Run
+        env:
+          DOWNBEAT_API_KEY: dbk_e2e
+          CHECK_URL: http://localhost:8080
+          CHART: oci://ghcr.io/downbeat-hq/charts/downbeat-agent
+          CLUSTER: published
+        run: ./e2e/run.sh
+      - name: Fake Downbeat log
+        if: always()
+        run: cat fake.log || true
