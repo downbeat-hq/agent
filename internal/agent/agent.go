@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,8 +56,15 @@ type Agent struct {
 	cronjobs  []batchlisters.CronJobLister
 	jobs      []batchlisters.JobLister
 
-	events chan event
-	send   *sender
+	// Informer callbacks never block: they note what changed and nudge
+	// the run loop, which picks the changes up when it is free. A burst
+	// of updates to one Job is one reconcile of its latest state.
+	cronJobsDirty chan struct{} // 1-buffered
+	jobsDirty     chan struct{} // 1-buffered
+	pendingMu     sync.Mutex
+	pendingJobs   map[types.UID]*batchv1.Job
+
+	send *sender
 
 	// Owned by the run loop.
 	startedAt  time.Time
@@ -81,29 +89,18 @@ type run struct {
 // forgetAfter is how long a run is remembered after its Job is gone.
 const forgetAfter = time.Hour
 
-type eventKind int
-
-const (
-	cronJobChanged eventKind = iota
-	jobChanged
-	jobDeleted
-)
-
-type event struct {
-	kind eventKind
-	job  *batchv1.Job
-}
-
 // New makes an agent. Call Run to start it.
 func New(cfg Config, kube kubernetes.Interface, log *slog.Logger) *Agent {
 	api := &downbeat.Client{BaseURL: cfg.URL, APIKey: cfg.APIKey, UserAgent: "downbeat-agent/" + cfg.Version}
 	a := &Agent{
 		cfg: cfg, kube: kube, api: api, log: log, now: time.Now,
-		events:     make(chan event, 4096),
-		send:       newSender(api, log),
-		checks:     map[string]downbeat.Check{},
-		backfilled: map[string]bool{},
-		runs:       map[types.UID]*run{},
+		cronJobsDirty: make(chan struct{}, 1),
+		jobsDirty:     make(chan struct{}, 1),
+		pendingJobs:   map[types.UID]*batchv1.Job{},
+		send:          newSender(api, log),
+		checks:        map[string]downbeat.Check{},
+		backfilled:    map[string]bool{},
+		runs:          map[types.UID]*run{},
 	}
 	namespaces := cfg.Namespaces
 	if len(namespaces) == 0 {
@@ -114,14 +111,14 @@ func New(cfg Config, kube kubernetes.Interface, log *slog.Logger) *Agent {
 		cji := f.Batch().V1().CronJobs()
 		ji := f.Batch().V1().Jobs()
 		_, _ = cji.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    func(any) { a.push(event{kind: cronJobChanged}) },
-			UpdateFunc: func(any, any) { a.push(event{kind: cronJobChanged}) },
-			DeleteFunc: func(any) { a.push(event{kind: cronJobChanged}) },
+			AddFunc:    func(any) { nudge(a.cronJobsDirty) },
+			UpdateFunc: func(any, any) { nudge(a.cronJobsDirty) },
+			DeleteFunc: func(any) { nudge(a.cronJobsDirty) },
 		})
 		_, _ = ji.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    func(o any) { a.pushJob(jobChanged, o) },
-			UpdateFunc: func(_, o any) { a.pushJob(jobChanged, o) },
-			DeleteFunc: func(o any) { a.pushJob(jobDeleted, o) },
+			AddFunc:    func(o any) { a.pushJob(o) },
+			UpdateFunc: func(_, o any) { a.pushJob(o) },
+			DeleteFunc: func(o any) { a.pushJob(o) },
 		})
 		a.factories = append(a.factories, f)
 		a.cronjobs = append(a.cronjobs, cji.Lister())
@@ -130,17 +127,43 @@ func New(cfg Config, kube kubernetes.Interface, log *slog.Logger) *Agent {
 	return a
 }
 
-func (a *Agent) push(e event) { a.events <- e }
+// nudge wakes the run loop without ever blocking.
+func nudge(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
 
-func (a *Agent) pushJob(kind eventKind, o any) {
+// pushJob notes a Job's latest state (a deleted Job's last one) for the run
+// loop. A change and a delete are reconciled the same way.
+func (a *Agent) pushJob(o any) {
 	if d, ok := o.(cache.DeletedFinalStateUnknown); ok {
 		o = d.Obj
 	}
-	if j, ok := o.(*batchv1.Job); ok {
-		if _, owned := ownerCronJob(j); owned {
-			a.push(event{kind: kind, job: j})
-		}
+	j, ok := o.(*batchv1.Job)
+	if !ok {
+		return
 	}
+	if _, owned := ownerCronJob(j); !owned {
+		return
+	}
+	a.pendingMu.Lock()
+	a.pendingJobs[j.UID] = j
+	a.pendingMu.Unlock()
+	nudge(a.jobsDirty)
+}
+
+// takeJobs hands over the Jobs noted since the last call.
+func (a *Agent) takeJobs() []*batchv1.Job {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	out := make([]*batchv1.Job, 0, len(a.pendingJobs))
+	for _, j := range a.pendingJobs {
+		out = append(out, j)
+	}
+	clear(a.pendingJobs)
+	return out
 }
 
 // Run watches the cluster until ctx ends.
@@ -194,16 +217,13 @@ func (a *Agent) Run(ctx context.Context) error {
 			if a.cronJobsHash() != a.cjHash {
 				a.syncAndReconcile(ctx)
 			}
-		case e := <-a.events:
-			switch e.kind {
-			case cronJobChanged:
-				if debounce == nil {
-					debounce = time.After(syncDebounce)
-				}
-			case jobChanged:
-				a.reconcile(ctx, e.job)
-			case jobDeleted:
-				a.reconcile(ctx, e.job)
+		case <-a.cronJobsDirty:
+			if debounce == nil {
+				debounce = time.After(syncDebounce)
+			}
+		case <-a.jobsDirty:
+			for _, j := range a.takeJobs() {
+				a.reconcile(ctx, j)
 			}
 		}
 	}
