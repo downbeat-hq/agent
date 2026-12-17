@@ -112,6 +112,7 @@ jobs:
       - name: Pull the published chart anonymously
         run: |
           helm show chart oci://ghcr.io/downbeat-hq/charts/downbeat-agent
+          mkdir -p /tmp/chart
           helm pull oci://ghcr.io/downbeat-hq/charts/downbeat-agent -d /tmp/chart
           ls -l /tmp/chart
       - name: Start the fake Downbeat
