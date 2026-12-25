@@ -64,10 +64,10 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Start k3s
         run: |
-          curl -sfL -o k3s-install.sh "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION/+/%2B}/install.sh"
-          echo "$K3S_INSTALL_SHA256  k3s-install.sh" | sha256sum -c -
+          curl -sfL -o "$RUNNER_TEMP/k3s-install.sh" "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION/+/%2B}/install.sh"
+          echo "$K3S_INSTALL_SHA256  $RUNNER_TEMP/k3s-install.sh" | sha256sum -c -
           INSTALL_K3S_VERSION="$K3S_VERSION" \
-            sh k3s-install.sh --disable=traefik,metrics-server --write-kubeconfig-mode=644
+            sh "$RUNNER_TEMP/k3s-install.sh" --disable=traefik,metrics-server --write-kubeconfig-mode=644
           mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
           for i in $(seq 1 60); do kubectl get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2; done
           kubectl get nodes
@@ -108,10 +108,10 @@ jobs:
           helm registry logout ghcr.io 2>/dev/null || true
       - name: Start k3s
         run: |
-          curl -sfL -o k3s-install.sh "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION/+/%2B}/install.sh"
-          echo "$K3S_INSTALL_SHA256  k3s-install.sh" | sha256sum -c -
+          curl -sfL -o "$RUNNER_TEMP/k3s-install.sh" "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION/+/%2B}/install.sh"
+          echo "$K3S_INSTALL_SHA256  $RUNNER_TEMP/k3s-install.sh" | sha256sum -c -
           INSTALL_K3S_VERSION="$K3S_VERSION" \
-            sh k3s-install.sh --disable=traefik,metrics-server --write-kubeconfig-mode=644
+            sh "$RUNNER_TEMP/k3s-install.sh" --disable=traefik,metrics-server --write-kubeconfig-mode=644
           mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
           for i in $(seq 1 60); do kubectl get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2; done
           kubectl get nodes
