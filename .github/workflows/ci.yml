@@ -15,14 +15,16 @@ concurrency:
 env:
   # The Kubernetes release the end-to-end test runs on.
   K3S_VERSION: v1.37.3+k3s1
+  # SHA-256 of install.sh at that k3s release tag. Update both together.
+  K3S_INSTALL_SHA256: ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b
 
 jobs:
   test:
     name: Lint and test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -37,7 +39,7 @@ jobs:
         run: go tool staticcheck ./...
       - name: Test
         run: go test -race -count=1 ./...
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Helm lint
         run: |
           helm lint charts/downbeat-agent --set cluster=ci --set apiKey=dbk_x
@@ -55,15 +57,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Start k3s
         run: |
-          curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="$K3S_VERSION" \
-            sh -s - --disable=traefik,metrics-server --write-kubeconfig-mode=644
+          curl -sfL -o "$RUNNER_TEMP/k3s-install.sh" "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION/+/%2B}/install.sh"
+          echo "$K3S_INSTALL_SHA256  $RUNNER_TEMP/k3s-install.sh" | sha256sum -c -
+          INSTALL_K3S_VERSION="$K3S_VERSION" \
+            sh "$RUNNER_TEMP/k3s-install.sh" --disable=traefik,metrics-server --write-kubeconfig-mode=644
           mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
           for i in $(seq 1 60); do kubectl get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2; done
           kubectl get nodes
@@ -93,19 +97,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Make sure no registry login is used
         run: |
           rm -f ~/.docker/config.json ~/.config/helm/registry/config.json
           helm registry logout ghcr.io 2>/dev/null || true
       - name: Start k3s
         run: |
-          curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="$K3S_VERSION" \
-            sh -s - --disable=traefik,metrics-server --write-kubeconfig-mode=644
+          curl -sfL -o "$RUNNER_TEMP/k3s-install.sh" "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION/+/%2B}/install.sh"
+          echo "$K3S_INSTALL_SHA256  $RUNNER_TEMP/k3s-install.sh" | sha256sum -c -
+          INSTALL_K3S_VERSION="$K3S_VERSION" \
+            sh "$RUNNER_TEMP/k3s-install.sh" --disable=traefik,metrics-server --write-kubeconfig-mode=644
           mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
           for i in $(seq 1 60); do kubectl get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2; done
           kubectl get nodes
