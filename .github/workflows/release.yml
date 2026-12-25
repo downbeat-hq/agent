@@ -52,6 +52,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: mode=max
+          sbom: true
           tags: ${{ steps.v.outputs.tags }}
           build-args: VERSION=${{ steps.v.outputs.build }}
           labels: |
