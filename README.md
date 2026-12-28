@@ -70,7 +70,9 @@ For each Job made by a watched CronJob the agent sends Downbeat a start ping
 when the Job starts and, when it ends, a ping with the exit code of its pod
 (`0` succeeded, anything else failed), or a failure with the Job's reason
 (for example `DeadlineExceeded`) when no pod has one. The Job's name is the
-run id, so overlapping runs are told apart and run time is measured.
+run id shown with its pings. Run time is measured from the start ping.
+Overlapping runs of a CronJob are not kept apart: a finish ends the run that
+started last.
 
 Pings are retried for up to 30 minutes while Downbeat cannot be reached.
 After a restart the agent reports the latest run of each CronJob that ended

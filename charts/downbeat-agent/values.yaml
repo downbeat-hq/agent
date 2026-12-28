@@ -24,8 +24,8 @@ namespaces: []
 optIn: false
 
 # Who checks made by the agent alert. Left empty, new checks alert whoever
-# made the API key's service account and every Slack, Telegram and webhook
-# channel of the account. Changes made in Downbeat afterwards stick.
+# made the API key's service account and every other alert channel of the
+# account (Slack, Telegram, ntfy, Pushover, webhooks). Changes made in Downbeat afterwards stick.
 alerts:
   emails: []
   channelIds: []
