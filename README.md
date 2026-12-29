@@ -74,9 +74,21 @@ run id shown with its pings. Run time is measured from the start ping.
 Overlapping runs of a CronJob are not kept apart: a finish ends the run that
 started last.
 
-Pings are retried for up to 30 minutes while Downbeat cannot be reached.
-After a restart the agent reports the latest run of each CronJob that ended
-while it was down, if Downbeat has not heard of it, and nothing older.
+Pings go out in order, one at a time, and each is retried for up to 30
+minutes while Downbeat cannot be reached. Downbeat counts a ping from when it
+arrives, so after a network outage a run's time can look shorter or longer
+than it was.
+
+After a restart the agent reads from Downbeat which runs it has heard of, and
+reports what is missing:
+
+- of the runs that ended while the agent was down, the latest one of each
+  CronJob, if it ended within the last 24 hours; older ones are left out,
+- after that, the start of a run still in progress.
+
+When the agent is told to stop, it first sends the pings that still wait, for
+a few seconds at most.
+
 Run one agent per cluster (the chart does): two would report every run twice.
 
 ## Development

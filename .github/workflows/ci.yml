@@ -44,6 +44,10 @@ jobs:
         run: |
           helm lint charts/downbeat-agent --set cluster=ci --set apiKey=dbk_x
           helm lint charts/downbeat-agent --set cluster=ci --set existingSecret=s --set 'namespaces={a,b}' --set logs.capture=failed
+          # Large channel ids stay whole numbers, from a file and from --set.
+          printf 'alerts:\n  channelIds: [7, 1234567, "2345678"]\n' > "$RUNNER_TEMP/ids.yaml"
+          helm template x charts/downbeat-agent --set cluster=ci --set apiKey=dbk_x -f "$RUNNER_TEMP/ids.yaml" | grep -F '"7,1234567,2345678"'
+          helm template x charts/downbeat-agent --set cluster=ci --set apiKey=dbk_x --set 'alerts.channelIds={7,1234567}' | grep -F '"7,1234567"'
           # Bad values must fail, not install something broken.
           ! helm template x charts/downbeat-agent --set apiKey=dbk_x >/dev/null 2>&1
           ! helm template x charts/downbeat-agent --set cluster=ci >/dev/null 2>&1

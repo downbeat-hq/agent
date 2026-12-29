@@ -48,6 +48,9 @@ type Server struct {
 	// address the agent reaches the fake at.
 	PingBase string
 	APIKey   string
+	// Intercept, when set before the first request, sees every request first.
+	// A status other than 0 is the answer to it, as from a proxy in between.
+	Intercept func(*http.Request) int
 
 	mu     sync.Mutex
 	checks map[string]*check // by namespace/name
@@ -94,7 +97,36 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /ping/{key}", s.handlePing)
 	mux.HandleFunc("POST /ping/{key}/{action}", s.handlePing)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.Intercept != nil {
+			if status := s.Intercept(r); status != 0 {
+				// Some proxies repeat the address in their error page.
+				http.Error(w, http.StatusText(status)+": "+r.URL.Path, status)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// AddPing stores a ping of the CronJob namespace/name, as if it had arrived.
+func (s *Server) AddPing(key, kind, runID string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checks[key].add(Ping{Kind: kind, RunID: &runID, Received: at.UTC()})
+}
+
+func (c *check) add(p Ping) {
+	c.pings = append(c.pings, p)
+	c.LastPingAt = &p.Received
+	switch p.Kind {
+	case "start":
+		c.Status = "running"
+	case "success":
+		c.Status = "up"
+	case "fail":
+		c.Status = "down"
+	}
 }
 
 func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
@@ -189,12 +221,21 @@ func (s *Server) handleList(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handlePings(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be a number from 1 to 100"})
+			return
+		}
+		limit = n
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range s.checks {
 		if c.ID == r.PathValue("id") {
 			out := make([]Ping, 0, len(c.pings))
-			for i := len(c.pings) - 1; i >= 0; i-- { // newest first, as Downbeat
+			for i := len(c.pings) - 1; i >= 0 && len(out) < limit; i-- { // newest first, as Downbeat
 				out = append(out, c.pings[i])
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"pings": out})
@@ -240,16 +281,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	if rid := r.URL.Query().Get("rid"); rid != "" {
 		p.RunID = &rid
 	}
-	c.pings = append(c.pings, p)
-	c.LastPingAt = &p.Received
-	switch p.Kind {
-	case "start":
-		c.Status = "running"
-	case "success":
-		c.Status = "up"
-	case "fail":
-		c.Status = "down"
-	}
+	c.add(p)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = io.WriteString(w, "ok\n")
 }

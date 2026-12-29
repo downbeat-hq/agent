@@ -32,13 +32,9 @@ import (
 	"github.com/downbeat-hq/agent/internal/downbeat"
 )
 
-// Backfill rules for runs that finished while the agent was not running.
 const (
-	// Only the latest finished run of each CronJob is reported, and only if
-	// it finished this long after the check's last ping (so a restart does
-	// not report a run twice) ...
-	backfillMargin = 30 * time.Second
-	// ... and no longer ago than this.
+	// backfillWindow is how long ago a run that ended while the agent was
+	// not running may have ended and still be reported.
 	backfillWindow = 24 * time.Hour
 	// syncDebounce gathers a burst of CronJob changes into one sync.
 	syncDebounce = 3 * time.Second
@@ -70,8 +66,14 @@ type Agent struct {
 	startedAt  time.Time
 	checks     map[string]downbeat.Check // by CronJob namespace/name
 	backfilled map[string]bool           // CronJobs whose earlier runs were looked at
+	asking     map[string]bool           // CronJobs whose check's pings are being read, see restart.go
+	held       map[types.UID]*batchv1.Job
 	runs       map[types.UID]*run
 	cjHash     string // what the last sync sent, to tell whether to send again early
+
+	answers chan answer   // from ask to the run loop
+	askSlot chan struct{} // one element for each request in progress
+	settle  time.Duration
 
 	ready      atomic.Bool
 	lastSyncOK atomic.Int64 // unix seconds
@@ -100,7 +102,12 @@ func New(cfg Config, kube kubernetes.Interface, log *slog.Logger) *Agent {
 		send:          newSender(api, log),
 		checks:        map[string]downbeat.Check{},
 		backfilled:    map[string]bool{},
+		asking:        map[string]bool{},
+		held:          map[types.UID]*batchv1.Job{},
 		runs:          map[types.UID]*run{},
+		answers:       make(chan answer),
+		askSlot:       make(chan struct{}, askAtOnce),
+		settle:        settleAfter,
 	}
 	namespaces := cfg.Namespaces
 	if len(namespaces) == 0 {
@@ -154,7 +161,7 @@ func (a *Agent) pushJob(o any) {
 	nudge(a.jobsDirty)
 }
 
-// takeJobs hands over the Jobs noted since the last call.
+// takeJobs hands over the Jobs noted since the last call, in reporting order.
 func (a *Agent) takeJobs() []*batchv1.Job {
 	a.pendingMu.Lock()
 	defer a.pendingMu.Unlock()
@@ -163,16 +170,18 @@ func (a *Agent) takeJobs() []*batchv1.Job {
 		out = append(out, j)
 	}
 	clear(a.pendingJobs)
-	return out
+	return inOrder(out)
 }
 
-// Run watches the cluster until ctx ends.
+// Run watches the cluster until ctx ends. Then it takes no more Jobs and
+// sends the pings that still wait, for a few seconds at most.
 func (a *Agent) Run(ctx context.Context) error {
 	a.startedAt = a.now()
 	if a.cfg.HealthAddr != "" {
 		go a.serveHealth(ctx)
 	}
-	go a.send.run(ctx)
+	go a.send.run()
+	defer a.send.stop()
 	for _, f := range a.factories {
 		f.Start(ctx.Done())
 	}
@@ -205,18 +214,31 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	ticker := time.NewTicker(a.cfg.SyncInterval)
 	defer ticker.Stop()
-	var debounce <-chan time.Time
+	var debounce, retry <-chan time.Time
+	var wait time.Duration
+	syncNow := func() {
+		if a.syncAndReconcile(ctx) {
+			retry, wait = nil, 0
+			return
+		}
+		wait = min(max(2*wait, 2*time.Second), time.Minute)
+		retry = time.After(wait)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			a.syncAndReconcile(ctx)
+			syncNow()
+		case <-retry:
+			syncNow()
 		case <-debounce:
 			debounce = nil
 			if a.cronJobsHash() != a.cjHash {
-				a.syncAndReconcile(ctx)
+				syncNow()
 			}
+		case an := <-a.answers:
+			a.answered(ctx, an)
 		case <-a.cronJobsDirty:
 			if debounce == nil {
 				debounce = time.After(syncDebounce)
@@ -229,12 +251,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
-func (a *Agent) syncAndReconcile(ctx context.Context) {
+// syncAndReconcile reports whether the sync worked.
+func (a *Agent) syncAndReconcile(ctx context.Context) bool {
 	if err := a.sync(ctx); err != nil {
 		a.log.Error("sync failed", "err", err)
-		return
+		return false
 	}
 	a.reconcileAll(ctx)
+	return true
 }
 
 func (a *Agent) namespacesLabel() string {
@@ -348,14 +372,18 @@ func (a *Agent) reconcileAll(ctx context.Context) {
 			byCronJob[j.Namespace+"/"+cj] = append(byCronJob[j.Namespace+"/"+cj], j)
 		}
 	}
-	for key, chk := range a.checks {
-		if !a.backfilled[key] {
-			a.backfill(ctx, chk, byCronJob[key])
-			a.backfilled[key] = true
+	for key := range a.checks {
+		if !a.backfilled[key] && !a.asking[key] {
+			a.lookBack(ctx, key, byCronJob[key])
 		}
 	}
-	for _, j := range jobs {
+	for _, j := range inOrder(jobs) {
 		a.reconcile(ctx, j)
+	}
+	for uid, j := range a.held {
+		if cj, _ := ownerCronJob(j); !a.asking[j.Namespace+"/"+cj] {
+			delete(a.held, uid) // its check is gone
+		}
 	}
 	now := a.now()
 	for uid, r := range a.runs {
@@ -363,39 +391,6 @@ func (a *Agent) reconcileAll(ctx context.Context) {
 			delete(a.runs, uid)
 		}
 	}
-}
-
-// backfill handles a CronJob's Jobs the first time its check is known:
-// runs that ended before the agent started are not reported, except the
-// latest one when Downbeat has not heard of it yet, and a run in progress
-// is reported as started unless its check already is running.
-func (a *Agent) backfill(ctx context.Context, chk downbeat.Check, jobs []*batchv1.Job) {
-	var latest *batchv1.Job
-	var latestAt time.Time
-	for _, j := range jobs {
-		s := stateOf(j)
-		r := a.runOf(j)
-		switch {
-		case s.Done && s.FinishedAt.Before(a.startedAt):
-			r.started, r.finished = true, true
-			if s.FinishedAt.After(latestAt) {
-				latest, latestAt = j, s.FinishedAt
-			}
-		case !s.Done && s.Started && j.Status.StartTime.Time.Before(a.startedAt):
-			r.started = true
-			if chk.Status != "running" {
-				a.report(ctx, chk, j, downbeat.Start, s)
-			}
-		}
-	}
-	if latest == nil || a.now().Sub(latestAt) > backfillWindow {
-		return
-	}
-	if chk.LastPingAt != nil && !latestAt.After(chk.LastPingAt.Add(backfillMargin)) {
-		return
-	}
-	a.log.Info("reporting a run that ended while the agent was not running", "job", latest.Namespace+"/"+latest.Name)
-	a.finish(ctx, chk, latest, stateOf(latest))
 }
 
 func (a *Agent) runOf(j *batchv1.Job) *run {
@@ -408,6 +403,36 @@ func (a *Agent) runOf(j *batchv1.Job) *run {
 	return r
 }
 
+// inOrder sorts Jobs for reporting: the ended ones first, by their end, then
+// those in progress, by their start. Downbeat takes a finish to end the run
+// that started last, so when an older run's end and a newer run's start are
+// found together, the end goes first and the newer run stays in progress.
+// That is also best for runs that overlap. Times are whole seconds: of runs
+// that ended together the one that started first goes first.
+func inOrder(jobs []*batchv1.Job) []*batchv1.Job {
+	slices.SortStableFunc(jobs, func(x, y *batchv1.Job) int {
+		sx, sy := stateOf(x), stateOf(y)
+		switch {
+		case sx.Done != sy.Done:
+			if sx.Done {
+				return -1
+			}
+			return 1
+		case sx.Done && !sx.FinishedAt.Equal(sy.FinishedAt):
+			return sx.FinishedAt.Compare(sy.FinishedAt)
+		}
+		return startOf(x).Compare(startOf(y))
+	})
+	return jobs
+}
+
+func startOf(j *batchv1.Job) time.Time {
+	if j.Status.StartTime == nil {
+		return j.CreationTimestamp.Time
+	}
+	return j.Status.StartTime.Time
+}
+
 // reconcile reports what is new about one Job.
 func (a *Agent) reconcile(ctx context.Context, j *batchv1.Job) {
 	cjName, ok := ownerCronJob(j)
@@ -416,8 +441,15 @@ func (a *Agent) reconcile(ctx context.Context, j *batchv1.Job) {
 	}
 	key := j.Namespace + "/" + cjName
 	chk, ok := a.checks[key]
-	if !ok || !a.backfilled[key] {
+	if !ok {
 		return // not watched, no check (yet), or skipped; looked at again after the next sync
+	}
+	if !a.backfilled[key] {
+		a.held[j.UID] = j // it may be deleted before the answer is here
+		return
+	}
+	if ctx.Err() != nil {
+		return // stopping: the next agent reports it
 	}
 	s := stateOf(j)
 	r := a.runOf(j)
@@ -427,6 +459,9 @@ func (a *Agent) reconcile(ctx context.Context, j *batchv1.Job) {
 	}
 	if s.Done && !r.finished {
 		r.started, r.finished = true, true
+		if s.FinishedAt.Before(a.startedAt) {
+			a.log.Info("reporting a run that ended while the agent was not running", "job", j.Namespace+"/"+j.Name)
+		}
 		a.finish(ctx, chk, j, s)
 	}
 }
@@ -445,6 +480,9 @@ func (a *Agent) report(ctx context.Context, chk downbeat.Check, j *batchv1.Job, 
 	p := downbeat.Ping{URL: chk.PingURL, Kind: kind, RunID: j.Name}
 	if kind != downbeat.Start {
 		pods, err := a.podsOf(ctx, j)
+		if ctx.Err() != nil {
+			return // stopping: the next agent reports it, with its exit code
+		}
 		if err != nil {
 			a.log.Warn("cannot list the Job's pods; reporting without an exit code", "job", j.Namespace+"/"+j.Name, "err", err)
 		}
