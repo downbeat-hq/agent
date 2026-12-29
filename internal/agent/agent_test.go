@@ -69,6 +69,7 @@ type harness struct {
 	fake *fakedownbeat.Server
 	ctx  context.Context
 	url  string
+	last *Agent // the one started last
 }
 
 func start(t *testing.T, cfg Config, objs ...runtime.Object) *harness {
@@ -106,6 +107,7 @@ func (h *harness) agent(cfg Config) (stop func()) {
 	}
 	a := New(cfg, h.kube, log)
 	a.send.giveUpAfter, a.send.flushFor, a.settle = 5*time.Second, time.Second, 500*time.Millisecond
+	h.last = a
 	ended := make(chan struct{})
 	go func() { _ = a.Run(ctx); close(ended) }()
 	stop = func() { cancel(); <-ended }

@@ -2,12 +2,12 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
-	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/downbeat-hq/agent/internal/downbeat"
 )
@@ -22,13 +22,22 @@ const (
 	// under a minute, and a check's own new runs wait only for its own answer.
 	askAtOnce = 4
 	askTries  = 3
+	// askEnough failed reads in a row, of any checks, end all reading until
+	// the next sync: no run waits for minutes on a server that is away.
+	askEnough = 8
 	// settleAfter is how long after its own start the agent believes that
-	// Downbeat has not heard of a run. Until then an agent that is just
-	// stopping can still be sending its last pings (for flushFor at most).
+	// Downbeat has not heard of a run from justBefore that start. Until then
+	// an agent that is just stopping can still be sending its last pings (for
+	// flushFor at most).
 	settleAfter = flushFor + 7*time.Second
-	// timeRuleMargin is for when the pings cannot be read, see timeRule.
+	justBefore  = 30 * time.Second
+	// timeRuleMargin and startDelay are for when the pings cannot be read,
+	// see timeRule.
 	timeRuleMargin = 30 * time.Second
+	startDelay     = 2 * time.Second
 )
+
+var errAskNoMore = errors.New("reading pings failed too often")
 
 // heard is which starts and ends of runs Downbeat has, by Job name.
 type heard struct {
@@ -91,39 +100,62 @@ func (a *Agent) lookBack(ctx context.Context, key string, jobs []*batchv1.Job) {
 // ask reads a check's newest pings after wait and hands the answer to the
 // run loop. When that fails, before is the answer.
 func (a *Agent) ask(ctx context.Context, key, checkID string, wait time.Duration, before *heard) {
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(wait):
-	}
 	an := answer{key: key, checkID: checkID, heard: before, settled: before != nil}
-	a.askSlot <- struct{}{}
 	for try := 1; ; try++ {
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 		at := a.now()
-		pings, err := a.api.Pings(cctx, checkID)
-		cancel()
+		h, err := a.read(ctx, checkID)
 		if err == nil {
-			an.heard, an.settled = newHeard(pings), !at.Before(a.startedAt.Add(a.settle))
+			an.heard, an.settled = h, !at.Before(a.settledAt)
 			break
 		}
 		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errAskNoMore) {
 			break
 		}
-		if try == askTries {
+		if permanent := downbeat.IsPermanent(err); permanent || try == askTries || a.askOnce.Load() {
+			if !permanent {
+				a.askOnce.Store(true)
+			}
 			a.log.Warn("cannot read which runs Downbeat has heard of", "cronjob", key, "err", err)
 			break
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(time.Duration(try) * time.Second):
-		}
+		wait = time.Duration(try) * time.Second
 	}
-	<-a.askSlot
 	select {
 	case <-ctx.Done():
 	case a.answers <- an:
 	}
+}
+
+// read reads a check's newest pings once it is its turn.
+func (a *Agent) read(ctx context.Context, checkID string) (*heard, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case a.askSlot <- struct{}{}:
+	}
+	defer func() { <-a.askSlot }()
+	if a.askFails.Load() >= askEnough {
+		return nil, errAskNoMore
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	pings, err := a.api.Pings(cctx, checkID)
+	if err != nil {
+		if !downbeat.IsPermanent(err) && a.askFails.Add(1) == askEnough && ctx.Err() == nil {
+			a.log.Warn("cannot read pings, telling by time which runs Downbeat has heard of", "err", err)
+		}
+		return nil, err
+	}
+	a.askFails.Store(0)
+	return newHeard(pings), nil
 }
 
 // answered goes on with a CronJob once ask has an answer.
@@ -140,7 +172,7 @@ func (a *Agent) answered(ctx context.Context, an answer) {
 	}
 	if an.heard != nil && !an.settled && a.missing(jobs, an.heard) {
 		a.asking[an.key] = true
-		go a.ask(ctx, an.key, chk.ID, a.startedAt.Add(a.settle).Sub(a.now()), an.heard)
+		go a.ask(ctx, an.key, chk.ID, a.settledAt.Sub(a.now()), an.heard)
 		return
 	}
 	a.release(ctx, an.key, jobs, an.heard)
@@ -179,14 +211,15 @@ func (a *Agent) mark(jobs []*batchv1.Job, start func(*batchv1.Job) bool, end fun
 	}
 }
 
-// missing reports whether h lacks something from before the agent started
-// that it would report.
+// missing reports whether h lacks something that a stopping agent may be
+// about to send: from just before this agent started, or the same second.
 func (a *Agent) missing(jobs []*batchv1.Job, h *heard) bool {
+	just := func(t time.Time) bool { return !t.Before(a.startedAt.Add(-justBefore)) && !t.After(a.startedAt) }
 	latest := a.latestBefore(jobs)
 	for _, j := range jobs {
 		s := stateOf(j)
-		if j == latest && !h.end(j, s.FinishedAt) && a.now().Sub(s.FinishedAt) <= backfillWindow ||
-			s.Started && !s.Done && startOf(j).Before(a.startedAt) && !h.start(j) {
+		if s.Done && just(s.FinishedAt) && (j == latest || s.FinishedAt.Equal(a.startedAt)) && !h.end(j, s.FinishedAt) ||
+			s.Started && !s.Done && just(startOf(j)) && !h.start(j) {
 			return true
 		}
 	}
@@ -207,8 +240,9 @@ func (a *Agent) latestBefore(jobs []*batchv1.Job) *batchv1.Job {
 // timeRule guesses what Downbeat has heard from the check alone, for when its
 // pings cannot be read. An end is unheard when it came well after the last
 // ping, or at all after it while the check still is running: then the last
-// ping was that run's start. A start is heard when the check is running and
-// had a ping since. The cluster's times are whole seconds.
+// ping was that run's start, which can arrive some time after it, startDelay,
+// when a very short run has ended. A start is heard when the check is running
+// and had a ping since. The cluster's times are whole seconds.
 func timeRule(chk downbeat.Check) (start func(*batchv1.Job) bool, end func(*batchv1.Job, time.Time) bool) {
 	running := chk.Status == "running"
 	var last time.Time
@@ -218,32 +252,18 @@ func timeRule(chk downbeat.Check) (start func(*batchv1.Job) bool, end func(*batc
 	start = func(j *batchv1.Job) bool { return running && !last.Before(startOf(j)) }
 	end = func(_ *batchv1.Job, at time.Time) bool {
 		if running {
-			return at.Before(last)
+			return at.Before(last.Add(-startDelay))
 		}
 		return !at.After(last.Add(timeRuleMargin))
 	}
 	return start, end
 }
 
-// jobsOf lists a CronJob's Jobs, with those seen since the agent asked and
-// deleted already.
+// jobsOf lists a CronJob's Jobs.
 func (a *Agent) jobsOf(key string) []*batchv1.Job {
-	var out []*batchv1.Job
-	add := func(j *batchv1.Job) {
-		if cj, ok := ownerCronJob(j); ok && j.Namespace+"/"+cj == key {
-			out = append(out, j)
-			delete(a.held, j.UID)
-		}
-	}
 	ns, _, _ := strings.Cut(key, "/")
-	for _, l := range a.jobs {
-		list, _ := l.Jobs(ns).List(labels.Everything())
-		for _, j := range list {
-			add(j)
-		}
-	}
-	for _, j := range a.held {
-		add(j)
-	}
-	return out
+	return slices.DeleteFunc(a.jobsIn(ns), func(j *batchv1.Job) bool {
+		cj, ok := ownerCronJob(j)
+		return !ok || j.Namespace+"/"+cj != key
+	})
 }

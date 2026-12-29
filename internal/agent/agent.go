@@ -64,6 +64,7 @@ type Agent struct {
 
 	// Owned by the run loop.
 	startedAt  time.Time
+	settledAt  time.Time                 // see settleAfter
 	checks     map[string]downbeat.Check // by CronJob namespace/name
 	backfilled map[string]bool           // CronJobs whose earlier runs were looked at
 	asking     map[string]bool           // CronJobs whose check's pings are being read, see restart.go
@@ -71,9 +72,11 @@ type Agent struct {
 	runs       map[types.UID]*run
 	cjHash     string // what the last sync sent, to tell whether to send again early
 
-	answers chan answer   // from ask to the run loop
-	askSlot chan struct{} // one element for each request in progress
-	settle  time.Duration
+	answers  chan answer   // from ask to the run loop
+	askSlot  chan struct{} // one element for each request in progress
+	askOnce  atomic.Bool   // reading failed for one check after all tries: one try each from now on
+	askFails atomic.Int32  // failed reads in a row
+	settle   time.Duration
 
 	ready      atomic.Bool
 	lastSyncOK atomic.Int64 // unix seconds
@@ -176,7 +179,9 @@ func (a *Agent) takeJobs() []*batchv1.Job {
 // Run watches the cluster until ctx ends. Then it takes no more Jobs and
 // sends the pings that still wait, for a few seconds at most.
 func (a *Agent) Run(ctx context.Context) error {
-	a.startedAt = a.now()
+	now := a.now()
+	a.startedAt = now.Truncate(time.Second) // as the cluster's times are
+	a.settledAt = now.Add(a.settle)
 	if a.cfg.HealthAddr != "" {
 		go a.serveHealth(ctx)
 	}
@@ -354,18 +359,35 @@ func (a *Agent) sync(ctx context.Context) error {
 	return nil
 }
 
-func (a *Agent) allJobs() []*batchv1.Job {
+// jobsIn lists the Jobs of a namespace, or of all ("") that are watched:
+// those in the cluster and those held that are deleted already.
+func (a *Agent) jobsIn(ns string) []*batchv1.Job {
 	var out []*batchv1.Job
+	seen := map[types.UID]bool{}
 	for _, l := range a.jobs {
-		list, _ := l.List(labels.Everything())
-		out = append(out, list...)
+		list, _ := l.Jobs(ns).List(labels.Everything())
+		for _, j := range list {
+			seen[j.UID] = true
+			out = append(out, j)
+		}
+	}
+	for uid, j := range a.held {
+		if !seen[uid] && (ns == metav1.NamespaceAll || j.Namespace == ns) {
+			out = append(out, j)
+		}
 	}
 	return out
 }
 
 // reconcileAll looks at every Job: after a sync, checks may be new.
 func (a *Agent) reconcileAll(ctx context.Context) {
-	jobs := a.allJobs()
+	a.askFails.Store(0)
+	// A Job noted before now can be deleted again. It has to be looked at
+	// together with the others: alone, an old run would pass for a new one.
+	for _, j := range a.takeJobs() {
+		a.held[j.UID] = j
+	}
+	jobs := a.jobsIn(metav1.NamespaceAll)
 	byCronJob := map[string][]*batchv1.Job{}
 	for _, j := range jobs {
 		if cj, ok := ownerCronJob(j); ok {
@@ -382,7 +404,7 @@ func (a *Agent) reconcileAll(ctx context.Context) {
 	}
 	for uid, j := range a.held {
 		if cj, _ := ownerCronJob(j); !a.asking[j.Namespace+"/"+cj] {
-			delete(a.held, uid) // its check is gone
+			delete(a.held, uid) // done with it, or its check is gone
 		}
 	}
 	now := a.now()
@@ -500,6 +522,9 @@ func (a *Agent) report(ctx context.Context, chk downbeat.Check, j *batchv1.Job, 
 		if a.cfg.Logs == LogsAll || (a.cfg.Logs == LogsFailed && s.Failed) {
 			if pod := newestPod(pods); pod != nil {
 				body.WriteString(a.tail(ctx, pod))
+			}
+			if ctx.Err() != nil {
+				return // stopping: the next agent sends the whole log
 			}
 		}
 		p.Body = body.String()

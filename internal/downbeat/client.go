@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -79,7 +81,10 @@ type Client struct {
 	BaseURL   string // e.g. https://app.downbeat.sh
 	APIKey    string
 	UserAgent string
-	HTTP      *http.Client
+	HTTP      *http.Client // nil: one of its own
+
+	once  sync.Once
+	stale atomic.Bool // a request failed: do not trust open connections
 }
 
 // APIError is an answer other than success. Permanent errors (4xx other
@@ -102,17 +107,39 @@ func (e *APIError) Permanent() bool {
 	return e.Status >= 400 && e.Status < 500
 }
 
+// IsForbidden reports whether err is a 403 answer.
+func IsForbidden(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Status == http.StatusForbidden
+}
+
 // IsPermanent reports whether err is an APIError that retrying cannot fix.
 func IsPermanent(err error) bool {
 	var ae *APIError
 	return errors.As(err, &ae) && ae.Permanent()
 }
 
-func (c *Client) http() *http.Client {
-	if c.HTTP != nil {
-		return c.HTTP
+// do sends a request. After a network cut an open connection can stay dead
+// for minutes while requests wait on it. So a connection that is silent is
+// tested, and after a request without an answer the next one gets a new
+// connection.
+func (c *Client) do(r *http.Request) (*http.Response, error) {
+	c.once.Do(func() {
+		if c.HTTP != nil {
+			return
+		}
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second}
+		c.HTTP = &http.Client{Timeout: 30 * time.Second, Transport: t}
+	})
+	if c.stale.Swap(false) {
+		c.HTTP.CloseIdleConnections()
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	resp, err := c.HTTP.Do(r)
+	if err != nil {
+		c.stale.Store(true)
+	}
+	return resp, err
 }
 
 // Sync sends the cluster's CronJobs.
@@ -131,7 +158,7 @@ func (c *Client) Sync(ctx context.Context, req SyncRequest) (SyncResult, error) 
 	hr.Header.Set("Authorization", "Bearer "+c.APIKey)
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set("User-Agent", c.UserAgent)
-	resp, err := c.http().Do(hr)
+	resp, err := c.do(hr)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -166,7 +193,7 @@ func (c *Client) Pings(ctx context.Context, checkID string) ([]PingRecord, error
 	}
 	hr.Header.Set("Authorization", "Bearer "+c.APIKey)
 	hr.Header.Set("User-Agent", c.UserAgent)
-	resp, err := c.http().Do(hr)
+	resp, err := c.do(hr)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +297,7 @@ func (c *Client) send(ctx context.Context, p Ping) error {
 	}
 	hr.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	hr.Header.Set("User-Agent", c.UserAgent)
-	resp, err := c.http().Do(hr)
+	resp, err := c.do(hr)
 	if err != nil {
 		return err
 	}

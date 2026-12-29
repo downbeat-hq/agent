@@ -77,7 +77,9 @@ started last.
 Pings go out in order, one at a time, and each is retried for up to 30
 minutes while Downbeat cannot be reached. Downbeat counts a ping from when it
 arrives, so after a network outage a run's time can look shorter or longer
-than it was.
+than it was. With log capture on, a report goes out without its log lines when
+a firewall on the way refuses them (answer 403), or when more than 1,000 pings
+already wait.
 
 After a restart the agent reads from Downbeat which runs it has heard of, and
 reports what is missing:

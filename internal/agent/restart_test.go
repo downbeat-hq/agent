@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/downbeat-hq/agent/internal/downbeat"
 	"github.com/downbeat-hq/agent/internal/fakedownbeat"
@@ -154,8 +157,9 @@ func TestRestartWithAFullList(t *testing.T) {
 	for i := range downbeat.MaxPings {
 		h.fake.AddPing("ops/full", "success", "other", now.Add(-time.Hour+time.Duration(i)*time.Second))
 	}
+	asked := h.countQuestions()
 	h.agent(Config{})
-	h.waitFor("sync", func() bool { return h.fake.Syncs() == 2 })
+	h.waitFor("the question", func() bool { return asked.Load() > 0 })
 	time.Sleep(700 * time.Millisecond)
 	if n := len(h.fake.Pings("ops/full")); n != downbeat.MaxPings {
 		t.Fatalf("%d pings, want no new one", n)
@@ -172,38 +176,219 @@ func TestRestartBesideAnAgentThatStops(t *testing.T) {
 	h.fake.AddPing("ops/both", "start", "both-1", now.Add(-time.Minute))
 	h.end(h.begin(cj, "both-1", now.Add(-time.Minute)), false, now.Add(-2*time.Second))
 	h.begin(cj, "both-2", now.Add(-time.Second))
-	asked := make(chan struct{}, 10)
-	h.fake.Intercept = func(r *http.Request) int {
-		if strings.HasSuffix(r.URL.Path, "/pings") {
-			defer func() { asked <- struct{}{} }()
-		}
-		return 0
-	}
+	asked := h.countQuestions()
 	h.agent(Config{})
-	<-asked
+	h.waitFor("the first question", func() bool { return asked.Load() == 1 })
 	time.Sleep(100 * time.Millisecond)
 	h.fake.AddPing("ops/both", "success", "both-1", time.Now())
 	h.fake.AddPing("ops/both", "start", "both-2", time.Now())
+	h.waitFor("the second question", func() bool { return asked.Load() == 2 })
 	h.expect("ops/both", "start both-1,success both-1,start both-2")
 }
 
-// A run that starts, ends and is deleted while the agent waits for the answer.
+// An unheard run from well before the agent's start is reported at once: no
+// stopping agent is about to send it.
+func TestNoSecondQuestionForAnOlderRun(t *testing.T) {
+	t.Parallel()
+	cj := cronJob("ops", "older", nil)
+	h := synced(t, cj)
+	now := time.Now()
+	h.fake.AddPing("ops/older", "success", "older-0", now.Add(-time.Hour))
+	h.end(h.begin(cj, "older-1", now.Add(-10*time.Minute)), false, now.Add(-9*time.Minute))
+	h.begin(cj, "older-2", now.Add(-time.Minute))
+	asked := h.countQuestions()
+	h.agent(Config{})
+	h.expect("ops/older", "success older-0,success older-1,start older-2")
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("%d questions, want 1", n)
+	}
+}
+
+// countQuestions counts the requests for a check's pings.
+func (h *harness) countQuestions() *atomic.Int64 {
+	var n atomic.Int64
+	h.fake.Intercept = func(r *http.Request) int {
+		if strings.HasSuffix(r.URL.Path, "/pings") {
+			n.Add(1)
+		}
+		return 0
+	}
+	return &n
+}
+
+// A run that starts, ends and is deleted while the agent waits for the first
+// of two answers.
 func TestRunDuringTheQuestion(t *testing.T) {
 	t.Parallel()
 	cj := cronJob("ops", "gone", nil)
 	h := synced(t, cj)
 	now := time.Now()
 	h.fake.AddPing("ops/gone", "success", "gone-0", now.Add(-time.Hour))
-	h.end(h.begin(cj, "gone-1", now.Add(-time.Minute)), false, now.Add(-30*time.Second))
+	h.end(h.begin(cj, "gone-1", now.Add(-time.Minute)), false, now.Add(-10*time.Second))
+	var asked atomic.Int64
+	answer := make(chan struct{})
+	h.fake.Intercept = func(r *http.Request) int {
+		if strings.HasSuffix(r.URL.Path, "/pings") && asked.Add(1) == 1 {
+			<-answer
+		}
+		return 0
+	}
 	h.agent(Config{})
-	h.waitFor("sync", func() bool { return h.fake.Syncs() == 2 })
-	time.Sleep(100 * time.Millisecond)
+	h.waitFor("the first question", func() bool { return asked.Load() == 1 })
 	j := h.begin(cj, "gone-2", time.Now())
 	time.Sleep(50 * time.Millisecond)
 	h.end(j, false, time.Now().Add(time.Second))
 	time.Sleep(50 * time.Millisecond)
-	_ = h.kube.BatchV1().Jobs("ops").Delete(h.ctx, "gone-2", metav1.DeleteOptions{})
+	h.delete("gone-2")
+	close(answer)
+	h.waitFor("the second question", func() bool { return asked.Load() == 2 })
 	h.expect("ops/gone", "success gone-0,success gone-1,success gone-2")
+}
+
+func (h *harness) delete(job string) {
+	h.t.Helper()
+	if err := h.kube.BatchV1().Jobs("ops").Delete(h.ctx, job, metav1.DeleteOptions{}); err != nil {
+		h.t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // for the agent to see it
+}
+
+// Jobs are cleaned up while the agent starts. An old failure, reported long
+// ago, must not come again; a run that Downbeat has not heard of must come.
+func TestJobDeletedWhileTheAgentStarts(t *testing.T) {
+	t.Parallel()
+	cj, unheard := cronJob("ops", "tidy", nil), cronJob("ops", "unheard", nil)
+	h := synced(t, cj, unheard)
+	now := time.Now()
+	h.fake.AddPing("ops/unheard", "success", "unheard-1", now.Add(-time.Hour))
+	h.end(h.begin(unheard, "unheard-2", now.Add(-6*time.Minute)), false, now.Add(-5*time.Minute))
+	h.end(h.begin(cj, "tidy-1", now.Add(-3*time.Hour)), true, now.Add(-2*time.Hour))
+	h.fake.AddPing("ops/tidy", "fail", "tidy-1", now.Add(-2*time.Hour))
+	h.fake.AddPing("ops/tidy", "success", "by hand", now.Add(-time.Hour))
+	syncing, goOn := make(chan struct{}), make(chan struct{})
+	h.fake.Intercept = func(r *http.Request) int {
+		if strings.HasSuffix(r.URL.Path, "/sync") {
+			close(syncing)
+			<-goOn
+		}
+		return 0
+	}
+	h.agent(Config{})
+	<-syncing
+	time.Sleep(100 * time.Millisecond)
+	h.delete("tidy-1")
+	h.delete("unheard-2")
+	close(goOn)
+	h.waitFor("sync", func() bool { return h.fake.Syncs() == 2 })
+	h.expect("ops/tidy", "fail tidy-1,success by hand")
+	h.expect("ops/unheard", "success unheard-1,success unheard-2")
+}
+
+// A Job that is in the cluster and held as well counts once, as it is now.
+func TestJobsIn(t *testing.T) {
+	t.Parallel()
+	cj := cronJob("ops", "x", nil)
+	h := newHarness(t, cj, jobOf(cj, "x-1"))
+	stop := h.agent(Config{})
+	h.waitFor("first sync", func() bool { return h.fake.Syncs() > 0 })
+	stop() // its state is the test's now
+	h.last.held = map[types.UID]*batchv1.Job{}
+	for _, name := range []string{"x-1", "x-2"} {
+		j := jobOf(cj, name)
+		j.Labels = map[string]string{"held": "yes"}
+		h.last.held[j.UID] = j
+	}
+	for ns, want := range map[string]string{"": "x-1:,x-2:yes", "ops": "x-1:,x-2:yes", "other": ""} {
+		var got []string
+		for _, j := range h.last.jobsIn(ns) {
+			got = append(got, j.Name+":"+j.Labels["held"])
+		}
+		if s := strings.Join(got, ","); s != want {
+			t.Errorf("%q: %s, want %s", ns, s, want)
+		}
+	}
+}
+
+// Two runs end in the second in which the agent starts. That is not before
+// its start, though the cluster's time for it is.
+func TestRunsEndInTheSecondOfTheStart(t *testing.T) {
+	t.Parallel()
+	cj := cronJob("ops", "same", nil)
+	h := synced(t, cj)
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(1200 * time.Millisecond)))
+	now := time.Now()
+	h.fake.AddPing("ops/same", "success", "same-0", now.Add(-time.Hour))
+	h.end(h.begin(cj, "same-1", now.Add(-4*time.Minute)), true, now)
+	h.end(h.begin(cj, "same-2", now.Add(-2*time.Minute)), false, now)
+	h.agent(Config{})
+	h.expect("ops/same", "success same-0,fail same-1,success same-2")
+}
+
+// The agent is told to stop while it reads the log of a run: the next agent
+// sends the whole of it.
+func TestStopWhileReadingTheLog(t *testing.T) {
+	t.Parallel()
+	cj := cronJob("ops", "log", nil)
+	h := newHarness(t, cj)
+	stop := h.agent(Config{Logs: LogsAll})
+	h.waitFor("first sync", func() bool { return h.fake.Syncs() > 0 })
+	j := h.begin(cj, "log-1", time.Now().Add(-time.Minute))
+	if _, err := h.kube.CoreV1().Pods("ops").Create(h.ctx, podOf(j, 0, time.Now()), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	h.expect("ops/log", "start log-1")
+	var once sync.Once
+	stopped := make(chan struct{})
+	h.kube.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() == "log" {
+			once.Do(func() {
+				go func() { stop(); close(stopped) }()
+				time.Sleep(100 * time.Millisecond)
+			})
+		}
+		return false, nil, nil
+	})
+	h.end(j, false, time.Now())
+	<-stopped
+	if got := runs(h.fake.Pings("ops/log")); got != "start log-1" {
+		t.Fatalf("pings: %s", got)
+	}
+	time.Sleep(time.Second)
+	h.agent(Config{Logs: LogsAll})
+	h.expect("ops/log", "start log-1,success log-1")
+	if body := h.fake.Pings("ops/log")[1].Body; !strings.Contains(body, "fake logs") {
+		t.Fatalf("text: %s", body)
+	}
+}
+
+// A firewall refuses every ping with a certain log line. The ping goes
+// without it, and does not hold back the others.
+func TestForbiddenText(t *testing.T) {
+	t.Parallel()
+	bad, good := cronJob("ops", "bad", nil), cronJob("ops", "good", nil)
+	h := newHarness(t, bad, good)
+	h.fake.Intercept = func(r *http.Request) int {
+		if strings.HasPrefix(r.URL.Path, "/ping/") {
+			b, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			if bytes.Contains(b, []byte("fake logs")) {
+				return http.StatusForbidden
+			}
+		}
+		return 0
+	}
+	h.agent(Config{Logs: LogsAll})
+	h.waitFor("first sync", func() bool { return h.fake.Syncs() > 0 })
+	j := h.begin(bad, "bad-1", time.Now())
+	if _, err := h.kube.CoreV1().Pods("ops").Create(h.ctx, podOf(j, 3, time.Now()), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	h.expect("ops/bad", "start bad-1")
+	h.end(j, true, time.Now().Add(time.Second))
+	time.Sleep(50 * time.Millisecond)
+	h.begin(good, "good-1", time.Now())
+	h.waitFor("the next ping", func() bool { return len(h.fake.Pings("ops/good")) == 1 })
+	h.expect("ops/bad", "start bad-1,fail bad-1")
 }
 
 // When the pings cannot be read, the check's last ping has to do.
@@ -241,6 +426,8 @@ func TestTimeRule(t *testing.T) {
 		{"start 0.4 s ago, ended 14 s later", "running", 400 * time.Millisecond, 14 * time.Second, false, false},
 		{"ended in the second of its start ping", "running", 400 * time.Millisecond, 0, true, false},
 		{"another run started after it", "running", time.Minute, 0, true, true},
+		{"its start ping came after its end", "running", 2900 * time.Millisecond, 0, true, false},
+		{"another run started 3 s after it", "running", 3 * time.Second, 0, true, true},
 		{"ended just before the ping of its end", "up", 800 * time.Millisecond, 0, false, true},
 		{"the cluster's clock is ahead", "up", 0, 10 * time.Second, false, true},
 		{"ended long after the last ping", "up", 0, time.Hour, false, false},
@@ -338,20 +525,24 @@ func TestStopSendsWhatIsQueued(t *testing.T) {
 	cj := cronJob("ops", "last", nil)
 	h := newHarness(t, cj)
 	var down atomic.Bool
+	var refused atomic.Int64
 	h.fake.Intercept = func(r *http.Request) int {
 		if down.Load() && strings.HasPrefix(r.URL.Path, "/ping/") {
+			refused.Add(1)
 			return http.StatusServiceUnavailable
 		}
 		return 0
 	}
+	// The start waits for its first retry, the end behind it.
+	waiting := func() bool { return refused.Swap(0) > 0 && len(h.last.send.queue) == 1 }
 	stop := h.agent(Config{})
 	h.waitFor("first sync", func() bool { return h.fake.Syncs() > 0 })
 	h.expect0("ops/last")
 	down.Store(true)
 	j := h.begin(cj, "last-1", time.Now().Add(-time.Minute))
-	time.Sleep(200 * time.Millisecond)
+	h.waitFor("the start", func() bool { return refused.Load() == 1 })
 	h.end(j, true, time.Now())
-	time.Sleep(200 * time.Millisecond)
+	h.waitFor("both pings", waiting)
 	down.Store(false)
 	stop() // before the first retry is due
 	if got := runs(h.fake.Pings("ops/last")); got != "start last-1,fail last-1" {
@@ -365,9 +556,9 @@ func TestStopSendsWhatIsQueued(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	down.Store(true)
 	j = h.begin(cj, "last-2", time.Now())
-	time.Sleep(100 * time.Millisecond)
+	h.waitFor("the start", func() bool { return refused.Load() > 0 })
 	h.end(j, false, time.Now())
-	time.Sleep(100 * time.Millisecond)
+	h.waitFor("both pings", waiting)
 	began := time.Now()
 	stop()
 	if d := time.Since(began); d > 3*time.Second {
@@ -430,6 +621,9 @@ func TestLogHoldsNoPingKey(t *testing.T) {
 		s.giveUpAfter = 0
 		s.deliver(context.Background(), downbeat.Ping{URL: srv + "/ping/" + key, Kind: downbeat.Start, RunID: "r"})
 	}
+	ok := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(ok.Close)
+	newSender(&downbeat.Client{}, log).deliver(context.Background(), downbeat.Ping{URL: ok.URL + "/ping/" + key})
 	s := newSender(&downbeat.Client{}, log)
 	s.queue = make(chan downbeat.Ping) // full
 	s.enqueue(downbeat.Ping{URL: "https://127.0.0.1:1/ping/" + key})
@@ -442,8 +636,17 @@ func TestLogHoldsNoPingKey(t *testing.T) {
 		s.deliver(ctx, downbeat.Ping{URL: u, Kind: downbeat.Fail, RunID: "r"})
 		cancel()
 	}
-	if got := buf.String(); strings.Contains(got, key) || strings.Count(got, "\n") < 10 {
-		t.Fatalf("log:\n%s", got)
+	got := buf.String()
+	if strings.Count(got, "\n") < 10 || !strings.Contains(got, "ping sent") {
+		t.Errorf("not the expected lines")
+	}
+	for i := range len(key) - 3 { // no piece of it either
+		if strings.Contains(got, key[i:i+4]) {
+			t.Errorf("the log holds %s", key[i:i+4])
+		}
+	}
+	if t.Failed() {
+		t.Logf("log:\n%s", got)
 	}
 }
 
