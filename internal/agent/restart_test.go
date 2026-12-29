@@ -75,6 +75,84 @@ func synced(t *testing.T, objs ...runtime.Object) *harness {
 	return h
 }
 
+// byHand is an agent whose run loop is the test. Its cluster is empty: every
+// Job it hears of is deleted already.
+func byHand(cj *batchv1.CronJob) (a *Agent, queued func() string) {
+	a = asker(nil)
+	a.checks["ops/"+cj.Name] = downbeat.Check{ID: "1", PingURL: "https://x/ping/k"}
+	return a, func() string {
+		var out []string
+		for len(a.send.queue) > 0 {
+			p := <-a.send.queue
+			out = append(out, p.Kind+" "+p.RunID)
+		}
+		return strings.Join(out, ",")
+	}
+}
+
+// A held run ends and its Job is deleted, and the answer comes before the
+// run loop has looked at that.
+func TestAnswerBeforeTheLatestChange(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		ends map[string]bool
+		want string
+	}{
+		"its end is known":     {map[string]bool{"x-1": true}, "start x-2"},
+		"its end is not known": {nil, "success x-1,start x-2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cj := cronJob("ops", "x", nil)
+			a, queued := byHand(cj)
+			running := func(name string, at time.Time) *batchv1.Job {
+				j, start := jobOf(cj, name), metav1.NewTime(at)
+				j.Status.StartTime = &start
+				return j
+			}
+			first := running("x-1", a.startedAt.Add(-time.Minute))
+			a.asking["ops/x"] = true
+			a.reconcile(t.Context(), first)
+			a.reconcile(t.Context(), running("x-2", a.startedAt.Add(20*time.Second)))
+			ended := first.DeepCopy()
+			finish(ended, false, a.startedAt.Add(10*time.Second))
+			a.pushJob(ended)
+			a.answered(t.Context(), answer{key: "ops/x", checkID: "1", settled: true,
+				heard: &heard{starts: map[string]bool{"x-1": true}, ends: c.ends}})
+			a.reconcilePending(t.Context())
+			if got := queued(); got != c.want {
+				t.Errorf("pings: %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+// The delete event of an old Job comes after the agent looked back, which did
+// not find the Job any more. A run the agent saw running is another matter.
+func TestLateDeleteEvent(t *testing.T) {
+	t.Parallel()
+	cj := cronJob("ops", "x", nil)
+	a, queued := byHand(cj)
+	a.lookBack(t.Context(), "ops/x", nil)
+	old := jobOf(cj, "x-1")
+	finish(old, true, a.startedAt.Add(-time.Hour))
+	for range 2 {
+		a.reconcile(t.Context(), old)
+	}
+	if got := queued(); got != "" {
+		t.Errorf("pings: %s, want none", got)
+	}
+
+	seen, start := jobOf(cj, "x-2"), metav1.NewTime(a.startedAt.Add(-time.Minute))
+	seen.Status.StartTime = &start
+	a.reconcile(t.Context(), seen)
+	ended := seen.DeepCopy()
+	finish(ended, true, a.startedAt.Add(-time.Second)) // the cluster's clock is behind
+	a.reconcile(t.Context(), ended)
+	if got := queued(); got != "start x-2,fail x-2" {
+		t.Errorf("pings: %s", got)
+	}
+}
+
 // The agent restarts during a run of some seconds, and the run ends
 // meanwhile: seconds after its own start ping.
 func TestRestartAroundAShortRun(t *testing.T) {

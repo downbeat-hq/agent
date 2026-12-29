@@ -160,6 +160,7 @@ func (a *Agent) read(ctx context.Context, checkID string) (*heard, error) {
 
 // answered goes on with a CronJob once ask has an answer.
 func (a *Agent) answered(ctx context.Context, an answer) {
+	a.reconcilePending(ctx) // what is held must be up to date
 	delete(a.asking, an.key)
 	chk, ok := a.checks[an.key]
 	if !ok || a.backfilled[an.key] {

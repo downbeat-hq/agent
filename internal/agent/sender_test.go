@@ -157,7 +157,7 @@ func TestReadingPingsFails(t *testing.T) {
 }
 
 // Once a check's pings could not be read in three tries, the next check gets
-// one.
+// one, until the next sync.
 func TestFewerTriesAfterAFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		requests := 0
@@ -168,6 +168,10 @@ func TestFewerTriesAfterAFailure(t *testing.T) {
 		}
 		if a.askAll(t.Context(), 1); requests != 4 {
 			t.Errorf("%d requests for both, want 4", requests)
+		}
+		a.reconcileAll(t.Context())
+		if a.askAll(t.Context(), 1); requests != 7 {
+			t.Errorf("%d requests with one after a sync, want 7", requests)
 		}
 	})
 }

@@ -74,7 +74,7 @@ type Agent struct {
 
 	answers  chan answer   // from ask to the run loop
 	askSlot  chan struct{} // one element for each request in progress
-	askOnce  atomic.Bool   // reading failed for one check after all tries: one try each from now on
+	askOnce  atomic.Bool   // reading failed for one check after all tries: one try each until the next sync
 	askFails atomic.Int32  // failed reads in a row
 	settle   time.Duration
 
@@ -176,6 +176,13 @@ func (a *Agent) takeJobs() []*batchv1.Job {
 	return inOrder(out)
 }
 
+// reconcilePending looks at the Jobs noted since the last call.
+func (a *Agent) reconcilePending(ctx context.Context) {
+	for _, j := range a.takeJobs() {
+		a.reconcile(ctx, j)
+	}
+}
+
 // Run watches the cluster until ctx ends. Then it takes no more Jobs and
 // sends the pings that still wait, for a few seconds at most.
 func (a *Agent) Run(ctx context.Context) error {
@@ -249,9 +256,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				debounce = time.After(syncDebounce)
 			}
 		case <-a.jobsDirty:
-			for _, j := range a.takeJobs() {
-				a.reconcile(ctx, j)
-			}
+			a.reconcilePending(ctx)
 		}
 	}
 }
@@ -382,8 +387,9 @@ func (a *Agent) jobsIn(ns string) []*batchv1.Job {
 // reconcileAll looks at every Job: after a sync, checks may be new.
 func (a *Agent) reconcileAll(ctx context.Context) {
 	a.askFails.Store(0)
+	a.askOnce.Store(false)
 	// A Job noted before now can be deleted again. It has to be looked at
-	// together with the others: alone, an old run would pass for a new one.
+	// together with the others, or its run would not be reported.
 	for _, j := range a.takeJobs() {
 		a.held[j.UID] = j
 	}
@@ -474,7 +480,14 @@ func (a *Agent) reconcile(ctx context.Context, j *batchv1.Job) {
 		return // stopping: the next agent reports it
 	}
 	s := stateOf(j)
+	seen := a.runs[j.UID] != nil
 	r := a.runOf(j)
+	if !seen && s.Done && s.FinishedAt.Before(a.startedAt) {
+		// An old Job, deleted just when lookBack listed the others: the cache
+		// lets go of it before its delete event is here.
+		r.started, r.finished = true, true
+		return
+	}
 	if s.Started && !r.started && !s.Done {
 		r.started = true
 		a.report(ctx, chk, j, downbeat.Start, s)
