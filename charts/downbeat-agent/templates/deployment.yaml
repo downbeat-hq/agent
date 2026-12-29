@@ -67,7 +67,12 @@ spec:
             - name: DOWNBEAT_ALERT_EMAILS
               value: {{ join "," .Values.alerts.emails | quote }}
             - name: DOWNBEAT_CHANNEL_IDS
-              value: {{ join "," .Values.alerts.channelIds | quote }}
+              {{- /* Numbers in a values file are floats: 1234567 would come out as 1.234567e+06. */}}
+              {{- $ids := list }}
+              {{- range .Values.alerts.channelIds }}
+              {{- $ids = append $ids (kindIs "float64" . | ternary (printf "%.0f" (float64 .)) (toString .)) }}
+              {{- end }}
+              value: {{ join "," $ids | quote }}
             - name: DOWNBEAT_LOGS
               value: {{ .Values.logs.capture | quote }}
             - name: DOWNBEAT_LOG_LINES

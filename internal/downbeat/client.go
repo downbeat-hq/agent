@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -79,11 +81,16 @@ type Client struct {
 	BaseURL   string // e.g. https://app.downbeat.sh
 	APIKey    string
 	UserAgent string
-	HTTP      *http.Client
+	HTTP      *http.Client // nil: one of its own
+
+	once  sync.Once
+	stale atomic.Bool // a request failed: do not trust open connections
 }
 
 // APIError is an answer other than success. Permanent errors (4xx other
-// than 408 and 429) are not worth retrying unchanged.
+// than 403, 408 and 429) are not worth retrying unchanged. Downbeat never
+// answers a ping with 403: that comes from something in between, such as a
+// proxy or a firewall, and passes like an outage.
 type APIError struct {
 	Status  int
 	Message string
@@ -93,7 +100,17 @@ func (e *APIError) Error() string { return fmt.Sprintf("downbeat: %d: %s", e.Sta
 
 // Permanent reports whether retrying the same request cannot help.
 func (e *APIError) Permanent() bool {
-	return e.Status >= 400 && e.Status < 500 && e.Status != 408 && e.Status != 429
+	switch e.Status {
+	case http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return e.Status >= 400 && e.Status < 500
+}
+
+// IsForbidden reports whether err is a 403 answer.
+func IsForbidden(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Status == http.StatusForbidden
 }
 
 // IsPermanent reports whether err is an APIError that retrying cannot fix.
@@ -102,11 +119,27 @@ func IsPermanent(err error) bool {
 	return errors.As(err, &ae) && ae.Permanent()
 }
 
-func (c *Client) http() *http.Client {
-	if c.HTTP != nil {
-		return c.HTTP
+// do sends a request. After a network cut an open connection can stay dead
+// for minutes while requests wait on it. So a connection that is silent is
+// tested, and after a request without an answer the next one gets a new
+// connection.
+func (c *Client) do(r *http.Request) (*http.Response, error) {
+	c.once.Do(func() {
+		if c.HTTP != nil {
+			return
+		}
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second}
+		c.HTTP = &http.Client{Timeout: 30 * time.Second, Transport: t}
+	})
+	if c.stale.Swap(false) {
+		c.HTTP.CloseIdleConnections()
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	resp, err := c.HTTP.Do(r)
+	if err != nil {
+		c.stale.Store(true)
+	}
+	return resp, err
 }
 
 // Sync sends the cluster's CronJobs.
@@ -125,7 +158,7 @@ func (c *Client) Sync(ctx context.Context, req SyncRequest) (SyncResult, error) 
 	hr.Header.Set("Authorization", "Bearer "+c.APIKey)
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set("User-Agent", c.UserAgent)
-	resp, err := c.http().Do(hr)
+	resp, err := c.do(hr)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -139,6 +172,43 @@ func (c *Client) Sync(ctx context.Context, req SyncRequest) (SyncResult, error) 
 		return SyncResult{}, fmt.Errorf("downbeat: sync answer: %w", err)
 	}
 	return out, nil
+}
+
+// MaxPings is the most pings Downbeat lists for a check.
+const MaxPings = 100
+
+// PingRecord is a ping Downbeat has stored.
+type PingRecord struct {
+	Kind       string    `json:"kind"`
+	RunID      string    `json:"run_id"`
+	ReceivedAt time.Time `json:"received_at"`
+}
+
+// Pings returns the newest pings of a check, MaxPings at most.
+func (c *Client) Pings(ctx context.Context, checkID string) ([]PingRecord, error) {
+	hr, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		strings.TrimRight(c.BaseURL, "/")+"/api/v1/checks/"+url.PathEscape(checkID)+"/pings?limit="+strconv.Itoa(MaxPings), nil)
+	if err != nil {
+		return nil, err
+	}
+	hr.Header.Set("Authorization", "Bearer "+c.APIKey)
+	hr.Header.Set("User-Agent", c.UserAgent)
+	resp, err := c.do(hr)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, apiError(resp.StatusCode, b)
+	}
+	var out struct {
+		Pings []PingRecord `json:"pings"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("downbeat: list of pings: %w", err)
+	}
+	return out.Pings, nil
 }
 
 func apiError(status int, b []byte) error {
@@ -189,21 +259,55 @@ func (p Ping) PingURL() string {
 }
 
 // Send delivers one ping. Ping URLs carry their own key, so it sends no API
-// key. A 200 means the ping is stored.
+// key, and no error's text holds that key. A 200 means the ping is stored.
 func (c *Client) Send(ctx context.Context, p Ping) error {
+	if err := c.send(ctx, p); err != nil {
+		return keylessError{err, pingKey(p.URL)}
+	}
+	return nil
+}
+
+// keylessError is an error whose text has a ping key taken out: net/http puts
+// the address of a failed request into its errors, and a server in between can
+// answer with a page that repeats it.
+type keylessError struct {
+	err error
+	key string
+}
+
+func (e keylessError) Error() string {
+	if e.key == "" {
+		return e.err.Error()
+	}
+	return strings.ReplaceAll(e.err.Error(), e.key, "…")
+}
+
+func (e keylessError) Unwrap() error { return e.err }
+
+// pingKey is the secret part of a ping URL: the last part of its path.
+func pingKey(u string) string {
+	u = strings.TrimRight(u, "/")
+	return u[strings.LastIndexByte(u, '/')+1:]
+}
+
+func (c *Client) send(ctx context.Context, p Ping) error {
 	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, p.PingURL(), strings.NewReader(p.Body))
 	if err != nil {
 		return err
 	}
 	hr.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	hr.Header.Set("User-Agent", c.UserAgent)
-	resp, err := c.http().Do(hr)
+	resp, err := c.do(hr)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode != http.StatusOK {
+		// Before apiError shortens the text: it could leave half a key.
+		if key := pingKey(p.URL); key != "" {
+			b = bytes.ReplaceAll(b, []byte(key), []byte("…"))
+		}
 		return apiError(resp.StatusCode, b)
 	}
 	return nil

@@ -68,16 +68,32 @@ type harness struct {
 	kube *fake.Clientset
 	fake *fakedownbeat.Server
 	ctx  context.Context
+	url  string
+	last *Agent // the one started last
 }
 
 func start(t *testing.T, cfg Config, objs ...runtime.Object) *harness {
+	t.Helper()
+	h := newHarness(t, objs...)
+	h.agent(cfg)
+	h.waitFor("first sync", func() bool { return h.fake.Syncs() > 0 })
+	return h
+}
+
+// newHarness is a cluster and a Downbeat without an agent yet.
+func newHarness(t *testing.T, objs ...runtime.Object) *harness {
 	t.Helper()
 	db := fakedownbeat.New("dbk_test")
 	srv := httptest.NewServer(db.Handler())
 	t.Cleanup(srv.Close)
 	db.PingBase = srv.URL
-	kube := fake.NewClientset(objs...)
-	cfg.URL, cfg.APIKey, cfg.Cluster, cfg.Version = srv.URL, "dbk_test", "test", "test"
+	return &harness{t: t, kube: fake.NewClientset(objs...), fake: db, ctx: t.Context(), url: srv.URL}
+}
+
+// agent starts an agent and returns how to stop it, as SIGTERM does.
+func (h *harness) agent(cfg Config) (stop func()) {
+	h.t.Helper()
+	cfg.URL, cfg.APIKey, cfg.Cluster, cfg.Version = h.url, "dbk_test", "test", "test"
 	if cfg.SyncInterval == 0 {
 		cfg.SyncInterval = time.Hour
 	}
@@ -85,17 +101,18 @@ func start(t *testing.T, cfg Config, objs ...runtime.Object) *harness {
 		cfg.Logs = LogsOff
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if os.Getenv("AGENT_TEST_LOG") != "" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	a := New(cfg, kube, log)
-	a.send.giveUpAfter = 5 * time.Second
-	go func() { _ = a.Run(ctx) }()
-	h := &harness{t: t, kube: kube, fake: db, ctx: ctx}
-	h.waitFor("first sync", func() bool { return db.Syncs() > 0 })
-	return h
+	a := New(cfg, h.kube, log)
+	a.send.giveUpAfter, a.send.flushFor, a.settle = 5*time.Second, time.Second, 500*time.Millisecond
+	h.last = a
+	ended := make(chan struct{})
+	go func() { _ = a.Run(ctx); close(ended) }()
+	stop = func() { cancel(); <-ended }
+	h.t.Cleanup(stop)
+	return stop
 }
 
 func (h *harness) waitFor(what string, ok func() bool) {
@@ -216,7 +233,7 @@ func TestBackfillReportsOnlyTheLatestEarlierRun(t *testing.T) {
 	h := start(t, Config{}, cj, old, last, running, podOf(last, 1, time.Now().Add(-time.Hour)))
 	h.waitFor("backfill", func() bool { return len(h.fake.Pings("ops/nightly")) == 2 })
 	time.Sleep(200 * time.Millisecond)
-	if got := kinds(h.fake.Pings("ops/nightly")); got != "start,fail:1" && got != "fail:1,start" {
+	if got := kinds(h.fake.Pings("ops/nightly")); got != "fail:1,start" {
 		t.Fatalf("pings: %s", got)
 	}
 }
