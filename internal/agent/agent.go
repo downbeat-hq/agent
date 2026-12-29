@@ -323,6 +323,7 @@ func (a *Agent) sync(ctx context.Context) error {
 		CronJobs:     []downbeat.CronJob{},
 		AlertEmails:  a.cfg.AlertEmails,
 		ChannelIDs:   a.cfg.ChannelIDs,
+		SyncInterval: intervalSeconds(a.cfg.SyncInterval),
 	}
 	for _, cj := range a.watchedCronJobs() {
 		d, warns := toDownbeat(cj)

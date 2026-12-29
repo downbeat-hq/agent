@@ -95,6 +95,12 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	return c, errors.Join(errs...)
 }
 
+// intervalSeconds is the sync interval as Downbeat takes it: whole seconds,
+// rounded up, and a day for anything longer.
+func intervalSeconds(d time.Duration) int64 {
+	return int64((min(d, 24*time.Hour) + time.Second - 1) / time.Second)
+}
+
 func or(s, def string) string {
 	if strings.TrimSpace(s) == "" {
 		return def

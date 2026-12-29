@@ -40,6 +40,9 @@ type SyncRequest struct {
 	CronJobs     []CronJob `json:"cronjobs"`
 	AlertEmails  []string  `json:"alert_emails,omitempty"`
 	ChannelIDs   []int64   `json:"channel_ids,omitempty"`
+	// SyncInterval is how often the agent syncs: 30 to 86400. Downbeat tells
+	// from it when the agent has gone silent.
+	SyncInterval int64 `json:"sync_interval_seconds,omitempty"`
 }
 
 // Check is the part of a check the agent needs.
