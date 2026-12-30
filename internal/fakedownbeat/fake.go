@@ -55,10 +55,19 @@ type Server struct {
 	mu     sync.Mutex
 	checks map[string]*check // by namespace/name
 	syncs  int
+	// interval is what the last sync stated, in seconds, 0 for none.
+	interval int64
 }
 
 // New returns an empty fake that accepts apiKey.
 func New(apiKey string) *Server { return &Server{APIKey: apiKey, checks: map[string]*check{}} }
+
+// SyncInterval is the interval in seconds that the last sync stated, 0 for none.
+func (s *Server) SyncInterval() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.interval
+}
 
 // Syncs reports how many syncs arrived.
 func (s *Server) Syncs() int {
@@ -147,6 +156,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 type syncReq struct {
 	Cluster    string   `json:"cluster"`
+	Interval   *int64   `json:"sync_interval_seconds"` // optional, as in Downbeat
 	Namespaces []string `json:"namespaces"`
 	CronJobs   []struct {
 		Namespace string  `json:"namespace"`
@@ -160,13 +170,18 @@ type syncReq struct {
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	var in syncReq
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Cluster == "" || in.CronJobs == nil {
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Cluster == "" || in.CronJobs == nil ||
+		in.Interval != nil && (*in.Interval < 30 || *in.Interval > 86400) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "bad sync"})
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.syncs++
+	s.interval = 0
+	if in.Interval != nil {
+		s.interval = *in.Interval
+	}
 	seen := map[string]bool{}
 	created, deleted := 0, 0
 	var out []*check

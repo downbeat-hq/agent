@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"math"
 	"net/http/httptest"
 	"os"
 	"strconv"
@@ -276,6 +277,27 @@ func TestConfigFromEnv(t *testing.T) {
 	env["DOWNBEAT_LOGS"] = "everything"
 	if _, err := ConfigFromEnv(func(k string) string { return env[k] }); err == nil {
 		t.Fatal("bad DOWNBEAT_LOGS accepted")
+	}
+}
+
+// Every sync says how often the agent syncs.
+func TestSyncStatesItsInterval(t *testing.T) {
+	for _, c := range []struct {
+		interval time.Duration
+		want     int64
+	}{
+		{30 * time.Second, 30},
+		{5 * time.Minute, 300},
+		{90*time.Second + time.Millisecond, 91},
+		{24*time.Hour - time.Millisecond, 86400},
+		{24 * time.Hour, 86400},
+		{24*time.Hour + time.Millisecond, 86400},
+		{math.MaxInt64, 86400},
+	} {
+		h := start(t, Config{SyncInterval: c.interval}, cronJob("ops", "nightly", nil))
+		if got := h.fake.SyncInterval(); got != c.want {
+			t.Errorf("%v: sent %d, want %d", c.interval, got, c.want)
+		}
 	}
 }
 
