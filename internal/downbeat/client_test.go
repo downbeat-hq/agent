@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -97,4 +98,31 @@ func TestPermanent(t *testing.T) {
 			t.Errorf("%d: permanent %t, want %t", status, !want, want)
 		}
 	}
+}
+
+// A ping says how old its event is at the time it is sent. Without an age that
+// can be, it says none.
+func TestPingURL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		code, now := 3, time.Now()
+		waits := Ping{URL: "https://x/ping/k", Kind: Fail, ExitCode: &code, RunID: "r 1", ID: "u-fail", At: now}
+		for _, c := range []struct {
+			ping Ping
+			want string
+		}{
+			{waits, "/3?ago=0.000&pid=u-fail&rid=r+1"},
+			{Ping{URL: "https://x/ping/k", Kind: Success}, ""},
+			{Ping{URL: "https://x/ping/k", Kind: Start, At: now.Add(time.Second)}, "/start"},
+			{Ping{URL: "https://x/ping/k", Kind: Start, At: now.Add(-24 * time.Hour)}, "/start?ago=86400.000"},
+			{Ping{URL: "https://x/ping/k", Kind: Start, At: now.Add(-25 * time.Hour)}, "/start?ago=86400.000"},
+		} {
+			if got := c.ping.PingURL(); got != "https://x/ping/k"+c.want {
+				t.Errorf("got %s, want %s", got, c.want)
+			}
+		}
+		time.Sleep(90500 * time.Millisecond)
+		if got := waits.PingURL(); got != "https://x/ping/k/3?ago=90.500&pid=u-fail&rid=r+1" {
+			t.Errorf("later: %s", got)
+		}
+	})
 }

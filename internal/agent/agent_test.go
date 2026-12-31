@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
@@ -71,6 +72,9 @@ type harness struct {
 	ctx  context.Context
 	url  string
 	last *Agent // the one started last
+	// Set by onSynctest: the way to Downbeat, and how long a ping is retried.
+	net    http.RoundTripper
+	giveUp time.Duration
 }
 
 func start(t *testing.T, cfg Config, objs ...runtime.Object) *harness {
@@ -108,6 +112,9 @@ func (h *harness) agent(cfg Config) (stop func()) {
 	}
 	a := New(cfg, h.kube, log)
 	a.send.giveUpAfter, a.send.flushFor, a.settle = 5*time.Second, time.Second, 500*time.Millisecond
+	if h.net != nil {
+		a.api.HTTP, a.send.giveUpAfter = &http.Client{Transport: h.net}, h.giveUp
+	}
 	h.last = a
 	ended := make(chan struct{})
 	go func() { _ = a.Run(ctx); close(ended) }()
