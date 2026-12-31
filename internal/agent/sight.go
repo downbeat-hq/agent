@@ -34,7 +34,7 @@ const seenLate = 2 * time.Second
 func (a *Agent) saw(j *batchv1.Job, found bool) {
 	now := a.now()
 	at := func(cluster time.Time) time.Time {
-		if ago := now.Sub(cluster); found && ago > 0 {
+		if ago := now.Sub(cluster); found && !cluster.IsZero() && ago > 0 {
 			return now.Add(-ago) // keeps the monotonic reading
 		}
 		return now

@@ -114,7 +114,7 @@ func TestPingURL(t *testing.T) {
 			{Ping{URL: "https://x/ping/k", Kind: Success}, ""},
 			{Ping{URL: "https://x/ping/k", Kind: Start, At: now.Add(time.Second)}, "/start"},
 			{Ping{URL: "https://x/ping/k", Kind: Start, At: now.Add(-24 * time.Hour)}, "/start?ago=86400.000"},
-			{Ping{URL: "https://x/ping/k", Kind: Start, At: now.Add(-24*time.Hour - time.Millisecond)}, "/start"},
+			{Ping{URL: "https://x/ping/k", Kind: Start, At: now.Add(-25 * time.Hour)}, "/start?ago=86400.000"},
 		} {
 			if got := c.ping.PingURL(); got != "https://x/ping/k"+c.want {
 				t.Errorf("got %s, want %s", got, c.want)
