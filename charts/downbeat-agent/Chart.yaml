@@ -2,8 +2,8 @@ apiVersion: v2
 name: downbeat-agent
 description: Reports Kubernetes CronJob runs to Downbeat, the hosted monitor for scheduled jobs.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.1
+appVersion: "0.1.1"
 home: https://downbeat.sh
 sources:
   - https://github.com/downbeat-hq/agent
