@@ -242,9 +242,18 @@ type Ping struct {
 	ExitCode *int   // sent instead of Success or Fail when known
 	RunID    string // ties the start and finish of one run
 	Body     string // optional, e.g. a failure reason and log lines
+	// ID names this one ping. Downbeat stores one ping of a kind and an ID for
+	// each check within 24 hours, however often it comes.
+	ID string
+	// At is when it happened, by this machine's clock with its monotonic
+	// reading. Each Send says how long ago that was.
+	At time.Time
 }
 
-// PingURL is the address p is sent to.
+// maxAgo is the most Downbeat takes as the age of an event.
+const maxAgo = 24 * time.Hour
+
+// PingURL is the address p is sent to now.
 func (p Ping) PingURL() string {
 	u := p.URL
 	switch {
@@ -255,8 +264,18 @@ func (p Ping) PingURL() string {
 	case p.Kind == Fail:
 		u += "/fail"
 	}
+	q := url.Values{}
 	if p.RunID != "" {
-		u += "?rid=" + url.QueryEscape(p.RunID)
+		q.Set("rid", p.RunID)
+	}
+	if p.ID != "" {
+		q.Set("pid", p.ID)
+	}
+	if ago := time.Since(p.At); !p.At.IsZero() && ago >= 0 && ago <= maxAgo {
+		q.Set("ago", strconv.FormatFloat(ago.Seconds(), 'f', 3, 64))
+	}
+	if len(q) > 0 {
+		u += "?" + q.Encode()
 	}
 	return u
 }

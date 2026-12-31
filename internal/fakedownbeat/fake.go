@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,9 @@ type Ping struct {
 	RunID    *string   `json:"run_id"`
 	Received time.Time `json:"received_at"`
 	Body     string    `json:"-"`
+	ID       string    `json:"-"` // its pid
+	// Happened is Received less the ping's ago, or zero without one.
+	Happened time.Time `json:"-"`
 }
 
 type check struct {
@@ -123,6 +127,14 @@ func (s *Server) AddPing(key, kind, runID string, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.checks[key].add(Ping{Kind: kind, RunID: &runID, Received: at.UTC()})
+}
+
+// has reports whether p is the repeat of a stored ping: one of its kind with
+// its id, from the last 24 hours.
+func (c *check) has(p Ping) bool {
+	return p.ID != "" && slices.ContainsFunc(c.pings, func(o Ping) bool {
+		return o.ID == p.ID && o.Kind == p.Kind && p.Received.Sub(o.Received) < 24*time.Hour
+	})
 }
 
 func (c *check) add(p Ping) {
@@ -293,10 +305,17 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 			p.Kind = "fail"
 		}
 	}
-	if rid := r.URL.Query().Get("rid"); rid != "" {
+	q := r.URL.Query()
+	if rid := q.Get("rid"); rid != "" {
 		p.RunID = &rid
 	}
-	c.add(p)
+	// As Downbeat: an ago that is no number from 0 to 86400 is ignored.
+	if ago, err := strconv.ParseFloat(q.Get("ago"), 64); err == nil && ago >= 0 && ago <= 86400 {
+		p.Happened = p.Received.Add(-time.Duration(ago * float64(time.Second)))
+	}
+	if p.ID = q.Get("pid"); !c.has(p) {
+		c.add(p)
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = io.WriteString(w, "ok\n")
 }

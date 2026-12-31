@@ -51,6 +51,8 @@ type Agent struct {
 	factories []informers.SharedInformerFactory
 	cronjobs  []batchlisters.CronJobLister
 	jobs      []batchlisters.JobLister
+	// jobsSeen say when pushJob has had every Job of the first listing.
+	jobsSeen []cache.InformerSynced
 
 	// Informer callbacks never block: they note what changed and nudge
 	// the run loop, which picks the changes up when it is free. A burst
@@ -59,6 +61,7 @@ type Agent struct {
 	jobsDirty     chan struct{} // 1-buffered
 	pendingMu     sync.Mutex
 	pendingJobs   map[types.UID]*batchv1.Job
+	sights        map[types.UID]sight // guarded by pendingMu too, see sight.go
 
 	send *sender
 
@@ -89,6 +92,9 @@ type run struct {
 	// after its Job is gone: a delete event can still be queued when the
 	// Job has left the cache, and must not report the run again.
 	seen time.Time
+	// If this agent reported the start: when that was, by the agent's clock and
+	// by the cluster's.
+	startAt, clusterStart time.Time
 }
 
 // forgetAfter is how long a run is remembered after its Job is gone.
@@ -102,6 +108,7 @@ func New(cfg Config, kube kubernetes.Interface, log *slog.Logger) *Agent {
 		cronJobsDirty: make(chan struct{}, 1),
 		jobsDirty:     make(chan struct{}, 1),
 		pendingJobs:   map[types.UID]*batchv1.Job{},
+		sights:        map[types.UID]sight{},
 		send:          newSender(api, log),
 		checks:        map[string]downbeat.Check{},
 		backfilled:    map[string]bool{},
@@ -125,11 +132,14 @@ func New(cfg Config, kube kubernetes.Interface, log *slog.Logger) *Agent {
 			UpdateFunc: func(any, any) { nudge(a.cronJobsDirty) },
 			DeleteFunc: func(any) { nudge(a.cronJobsDirty) },
 		})
-		_, _ = ji.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    func(o any) { a.pushJob(o) },
-			UpdateFunc: func(_, o any) { a.pushJob(o) },
-			DeleteFunc: func(o any) { a.pushJob(o) },
+		reg, err := ji.Informer().AddEventHandler(cache.ResourceEventHandlerDetailedFuncs{
+			AddFunc:    func(o any, first bool) { a.pushJob(o, first) },
+			UpdateFunc: func(_, o any) { a.pushJob(o, false) },
+			DeleteFunc: func(o any) { a.pushJob(o, false) },
 		})
+		if err == nil { // it fails only for an informer that is stopped
+			a.jobsSeen = append(a.jobsSeen, reg.HasSynced)
+		}
 		a.factories = append(a.factories, f)
 		a.cronjobs = append(a.cronjobs, cji.Lister())
 		a.jobs = append(a.jobs, ji.Lister())
@@ -146,8 +156,9 @@ func nudge(c chan struct{}) {
 }
 
 // pushJob notes a Job's latest state (a deleted Job's last one) for the run
-// loop. A change and a delete are reconciled the same way.
-func (a *Agent) pushJob(o any) {
+// loop. A change and a delete are reconciled the same way. found is for a Job of
+// the first listing.
+func (a *Agent) pushJob(o any, found bool) {
 	if d, ok := o.(cache.DeletedFinalStateUnknown); ok {
 		o = d.Obj
 	}
@@ -160,6 +171,7 @@ func (a *Agent) pushJob(o any) {
 	}
 	a.pendingMu.Lock()
 	a.pendingJobs[j.UID] = j
+	a.saw(j, found)
 	a.pendingMu.Unlock()
 	nudge(a.jobsDirty)
 }
@@ -203,6 +215,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				return fmt.Errorf("cache for %v did not sync", typ)
 			}
 		}
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), a.jobsSeen...) {
+		return errors.New("the first Jobs did not arrive")
 	}
 	a.log.Info("watching", "cluster", a.cfg.Cluster, "namespaces", a.namespacesLabel(), "downbeat", a.cfg.URL,
 		"opt_in", a.cfg.OptIn, "logs", a.cfg.Logs)
@@ -420,6 +435,7 @@ func (a *Agent) reconcileAll(ctx context.Context) {
 			delete(a.runs, uid)
 		}
 	}
+	a.forgetSights(jobs)
 }
 
 func (a *Agent) runOf(j *batchv1.Job) *run {
@@ -491,29 +507,34 @@ func (a *Agent) reconcile(ctx context.Context, j *batchv1.Job) {
 	}
 	if s.Started && !r.started && !s.Done {
 		r.started = true
-		a.report(ctx, chk, j, downbeat.Start, s)
+		r.startAt, r.clusterStart = a.sightOf(j, s).start, startOf(j)
+		a.report(ctx, chk, j, downbeat.Start, s, r.startAt)
 	}
 	if s.Done && !r.finished {
 		r.started, r.finished = true, true
 		if s.FinishedAt.Before(a.startedAt) {
 			a.log.Info("reporting a run that ended while the agent was not running", "job", j.Namespace+"/"+j.Name)
 		}
-		a.finish(ctx, chk, j, s)
+		a.finish(ctx, chk, j, s, r.endedAt(s, a.sightOf(j, s).end))
 	}
 }
 
 // finish reports the end of a run, with its exit code when a pod has one,
 // and the failure reason and (when log capture is on) the last log lines.
-func (a *Agent) finish(ctx context.Context, chk downbeat.Check, j *batchv1.Job, s runState) {
+func (a *Agent) finish(ctx context.Context, chk downbeat.Check, j *batchv1.Job, s runState, at time.Time) {
 	kind := downbeat.Success
 	if s.Failed {
 		kind = downbeat.Fail
 	}
-	a.report(ctx, chk, j, kind, s)
+	a.report(ctx, chk, j, kind, s, at)
 }
 
-func (a *Agent) report(ctx context.Context, chk downbeat.Check, j *batchv1.Job, kind string, s runState) {
-	p := downbeat.Ping{URL: chk.PingURL, Kind: kind, RunID: j.Name}
+// report queues the ping about a Job's start or end. A Job starts and ends
+// once, and what the ping says of that is the same whoever sends it. So its id
+// is made from the Job: if the agent before this one, or another one beside it,
+// has reported the same, Downbeat drops the second ping.
+func (a *Agent) report(ctx context.Context, chk downbeat.Check, j *batchv1.Job, kind string, s runState, at time.Time) {
+	p := downbeat.Ping{URL: chk.PingURL, Kind: kind, RunID: j.Name, ID: string(j.UID) + "-" + kind, At: at}
 	if kind != downbeat.Start {
 		pods, err := a.podsOf(ctx, j)
 		if ctx.Err() != nil {

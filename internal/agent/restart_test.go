@@ -115,7 +115,7 @@ func TestAnswerBeforeTheLatestChange(t *testing.T) {
 			a.reconcile(t.Context(), running("x-2", a.startedAt.Add(20*time.Second)))
 			ended := first.DeepCopy()
 			finish(ended, false, a.startedAt.Add(10*time.Second))
-			a.pushJob(ended)
+			a.pushJob(ended, false)
 			a.answered(t.Context(), answer{key: "ops/x", checkID: "1", settled: true,
 				heard: &heard{starts: map[string]bool{"x-1": true}, ends: c.ends}})
 			a.reconcilePending(t.Context())

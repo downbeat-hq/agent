@@ -15,7 +15,9 @@ import (
 // After a restart the agent has to know which runs Downbeat has heard of. A
 // ping carries its Job's name as run id, so the agent reads the newest pings
 // of each check that has a Job in question, and marks the starts and ends it
-// finds there as reported. What is left unmarked, reconcile reports.
+// finds there as reported. What is left unmarked, reconcile reports. Should
+// Downbeat have it after all, it drops the ping, whose id is the same (see
+// report): that covers a wrong guess, but only for 24 hours.
 const (
 	// askAtOnce is how many checks' pings are read at the same time. Reading
 	// is cheap for Downbeat; a cluster of 1,000 CronJobs is through in well
